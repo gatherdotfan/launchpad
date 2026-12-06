@@ -1,0 +1,72 @@
+--- a/svm-runner/src/main.rs
++++ b/svm-runner/src/main.rs
+@@ -50,12 +50,69 @@
+     bytes
+ }
+ 
++// With CAPTURE_DIR set, each top-level instruction to one of the Lean programs in build/ is written there as an
++// InstrFixture (input only): its accounts as they start, its account metas and its data, named by the program.
++fn varint(out: &mut Vec<u8>, mut v: u64) { while v >= 0x80 { out.push((v as u8) | 0x80); v >>= 7; } out.push(v as u8); }
++fn field_bytes(out: &mut Vec<u8>, n: u64, b: &[u8]) { varint(out, n << 3 | 2); varint(out, b.len() as u64); out.extend_from_slice(b); }
++fn field_int(out: &mut Vec<u8>, n: u64, v: u64) { varint(out, n << 3); varint(out, v); }
++fn capture(svm: &LiteSVM, ix: &Instruction, payer: &Address) {
++    let Ok(dir) = std::env::var("CAPTURE_DIR") else { return };
++    let loader3 = address!("BPFLoaderUpgradeab1e11111111111111111111111");
++    let Some(prog) = svm.get_account(&ix.program_id) else { return };
++    let code = if prog.owner == loader3 && prog.data.len() >= 36 {
++        match svm.get_account(&Address::try_from(&prog.data[4..36]).unwrap()) { Some(pd) if pd.data.len() > 45 => pd.data[45..].to_vec(), _ => return }
++    } else { prog.data.clone() };
++    let build = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("build");
++    let mut name = None;
++    for e in std::fs::read_dir(&build).unwrap().flatten() {
++        let f = e.file_name().into_string().unwrap();
++        if !f.ends_with(".so") { continue }
++        let so = std::fs::read(e.path()).unwrap();
++        if code.len() >= so.len() && code[..so.len()] == so[..] && code[so.len()..].iter().all(|&b| b == 0) { name = Some(f.trim_end_matches(".so").to_string()); }
++    }
++    let Some(name) = name else { return };
++    let mut keys: Vec<Address> = Vec::new();
++    let add = |k: Address, keys: &mut Vec<Address>| if !keys.contains(&k) { keys.push(k) };
++    add(*payer, &mut keys);
++    for m in &ix.accounts { add(m.pubkey, &mut keys); }
++    add(ix.program_id, &mut keys);
++    for k in keys.clone() {
++        if let Some(a) = svm.get_account(&k) {
++            if a.owner == loader3 && a.executable && a.data.len() >= 36 { add(Address::try_from(&a.data[4..36]).unwrap(), &mut keys); }
++        }
++    }
++    let mut input = Vec::new();
++    field_bytes(&mut input, 1, ix.program_id.as_ref());
++    for k in &keys {
++        let a = svm.get_account(k).unwrap_or_default();
++        let mut acc = Vec::new();
++        field_bytes(&mut acc, 1, k.as_ref()); field_int(&mut acc, 2, a.lamports); field_int(&mut acc, 4, a.executable as u64);
++        field_bytes(&mut acc, 6, a.owner.as_ref()); field_bytes(&mut acc, 9, &a.data);
++        field_bytes(&mut input, 3, &acc);
++    }
++    for m in &ix.accounts {
++        let mut im = Vec::new();
++        field_int(&mut im, 1, keys.iter().position(|k| *k == m.pubkey).unwrap() as u64);
++        field_int(&mut im, 2, m.is_writable as u64);
++        field_int(&mut im, 3, (m.is_signer || m.pubkey == *payer) as u64);
++        field_bytes(&mut input, 4, &im);
++    }
++    field_bytes(&mut input, 5, &ix.data);
++    field_int(&mut input, 6, 1_400_000);
++    let mut fixture = Vec::new();
++    field_bytes(&mut fixture, 2, &input);
++    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    std::fs::write(format!("{dir}/{name}-{n:05}.fix"), fixture).unwrap();
++}
++
+ fn send_ix(
+     svm: &mut LiteSVM,
+     payer: &Keypair,
+     extra_signers: &[&Keypair],
+     ix: Instruction,
+ ) -> litesvm::types::TransactionResult {
++    capture(svm, &ix, &payer.pubkey());
+     let blockhash = svm.latest_blockhash();
+     let msg = Message::new(&[ix], Some(&payer.pubkey()));
+     let mut signers: Vec<&Keypair> = vec![payer];
