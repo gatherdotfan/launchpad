@@ -36,6 +36,7 @@ test: build/launchpad.so build/lean_amm.so
 	cargo run --release --manifest-path tests/Cargo.toml --bin launchpad-tests
 
 proofs:
+	$(LAKE) build LaunchpadProofs
 	$(LAKE) env lean scripts/Axioms.lean
 
 REFINE ?= refine2

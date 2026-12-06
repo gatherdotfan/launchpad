@@ -58,3 +58,8 @@ moreLeanArgs = ["--tstack=1048576"]
 [[lean_exe]]
 name = "spec-image"
 root = "SpecImage"
+
+# The launchpad's whole instructions, proven (Layer 2): PROOFS.md
+[[lean_lib]]
+name = "LaunchpadProofs"
+globs = ["LaunchpadProofs.+"]
