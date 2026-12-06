@@ -10,6 +10,7 @@ import LaunchpadProofs.Sell
 import LaunchpadProofs.Swap
 import LaunchpadProofs.Liquidity
 import LaunchpadProofs.OpenPool
+import LaunchpadProofs.InitConfig
 -- What each theorem rests on. LeanAmm.Math: Lean's own axioms (propext, Quot.sound), no sorry.
 -- LeanAmm.Verify: those, Classical.choice, and lean-svm's specification of its 128-bit multiply-and-
 -- divide, whose bit-level lemmas lean-svm proved with bv_decide (a SAT solver whose certificates Lean
@@ -61,3 +62,14 @@ import LaunchpadProofs.OpenPool
 #print axioms LaunchpadProofs.checkLpMint_ok
 #print axioms LaunchpadProofs.openPool_ok
 #print axioms LaunchpadProofs.entrypoint_openPool
+-- Calls: the program's call helper, and the System program's Allocate and Assign
+#print axioms LaunchpadProofs.cpiExec_ok
+#print axioms LaunchpadProofs.invoke_ok
+#print axioms LaunchpadProofs.defaultCpiHandler_allocate
+#print axioms LaunchpadProofs.defaultCpiHandler_assign
+-- InitConfig, whole
+#print axioms LaunchpadProofs.createConfig_ok
+#print axioms LaunchpadProofs.checkWsolAccount_keys
+#print axioms LaunchpadProofs.initConfig_ok
+#print axioms LaunchpadProofs.initLayout_of
+#print axioms LaunchpadProofs.entrypoint_initConfig
