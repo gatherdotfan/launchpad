@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 13 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, OpenPool, InitConfig (`entrypoint_…`); left: BuybackAndBurn, Launch |
+| Layer 2 per instruction (15) | 14 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, OpenPool, InitConfig, BuybackAndBurn (`entrypoint_…`); left: Launch |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -138,6 +138,21 @@ it signed; after the three System calls only Config's owner, length and data cha
 state is exactly `initedConfig` of that state. Not stated: that Config's address is `["config", bump]` (the specs
 do not model the signer check).
 
+## Layer 2: buyback and burn
+
+`LaunchpadProofs/Buyback.lean`. Thirteen accounts (`walkBuyback`). `buybackAndBurn_ok` and
+`entrypoint_buybackAndBurn`: a successful BuybackAndBurn checked `BuybackOk` (Config's keeper signed; Config
+records the authority, buyback vault, LEAN pool, LEAN mint and burn account given; the pool records its authority,
+vaults and mints); it spent `buyIn` SOL (the amount asked, at most the buyback vault's balance and Config's cap,
+more than 0) on lean-amm's `swapStep` against the pool's reserves; and `BuybackDone`: the buyback vault paid that
+wSOL into the SOL vault, the LEAN vault paid the LEAN out into the burn account, which burnt it at once (its
+balance ends as it began, the supply fell by exactly that much, and the account is of the LEAN mint and owned by
+Config's authority); the pool's reserves are the swap's and its volume rose by the SOL; Config's totals rose by
+the SOL, the LEAN and one buyback; the last buyback's time is the clock's; nothing else above the stack changed;
+each vault paid only on a call signed for its authority. The clock's time is carried through the four calls by
+`KeepsClock` (`kc_transferSigned`, `kc_burnSigned`: no call the program makes changes it). Two more assumptions:
+Token-2022's `TransferChecked` and `BurnChecked` for the LEAN mint.
+
 ## For auditors
 
 **Reproduce.** From `program/`, with the toolchain in `lean-toolchain`: `make audit`. It builds every proof (Lean's
@@ -166,10 +181,11 @@ names its remaining assumptions as hypotheses; there are no others:
 |---|---|---|
 | `Spec.InputLaidOut s` | the input region is laid out as the loader serializes it (account count, each account in range, data ≤ 10 MiB) | every `entrypoint_…` theorem that calls another program |
 | `s.stackSp = 0x200001000` | the loader's initial stack pointer | same |
-| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw |
-| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022), Deposit and Withdraw (either side) |
+| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, BuybackAndBurn |
+| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022), Deposit and Withdraw (either side), BuybackAndBurn (the LEAN leg) |
 | `MintToSpec h tokenProgramKey` | SPL Token's `MintTo`, when it succeeds: the destination is of the mint, the mint's authority is the one given, and the supply and the destination's balance rise by exactly the amount; nothing else written | Deposit |
 | `BurnSpec h tokenProgramKey` | SPL Token's `Burn`, when it succeeds: the account is of the mint and owned by the authority given, held the amount, and its balance and the supply fall by exactly it; nothing else written | Withdraw |
+| `BurnCheckedSpecFor P h token2022Key` | Token-2022's `BurnChecked(amount, decimals)`, when it succeeds, for mints satisfying `P` (the LEAN mint, with `MintLocal`): what `BurnSpec` says, and the decimals given are the mint's. Unlike the System specs, lean-svm's `defaultCpiHandler` does not model this instruction, so no model is shown to meet it | BuybackAndBurn |
 | `AllocateZeroSpec h` | the System program's `Allocate` of zero bytes, when it succeeds, writes nothing outside its account's 56-byte info record | OpenPool, InitConfig |
 | `AllocateSpec h` | the System program's `Allocate(space)`, when it succeeds (the call's info below the account's record, its length field below its data): the account was writable and empty, space ≤ 10 KiB; both length copies become the space, that much data is zeroed, nothing else written. lean-svm's `defaultCpiHandler` meets it (`defaultCpiHandler_allocate`) | InitConfig |
 | `AssignSpec h` | the System program's `Assign(owner)`, when it succeeds (the owner bytes below the account's owner field): the account was writable, its owner becomes those 32 bytes, nothing else written. `defaultCpiHandler` meets it (`defaultCpiHandler_assign`) | InitConfig |
