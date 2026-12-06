@@ -65,56 +65,58 @@ theorem currentTime_ok {s s' : SvmState} {v : UInt64} (hsp : 48 ≤ s.stackSp.to
 
 /-! ## What keeps the clock -/
 
-/-- A computation that, when it succeeds, leaves the clock's Unix time as it was. -/
+/-- A computation that, when it succeeds, leaves the clock (its Unix time and its slot) as it was. -/
 def KeepsClock {α : Type} (m : SolanaM α) : Prop :=
-  ∀ s a s', m s = .ok a s' → s'.unixTimestamp = s.unixTimestamp
+  ∀ s a s', m s = .ok a s' → s'.unixTimestamp = s.unixTimestamp ∧ s'.slot = s.slot
 
 theorem KeepsClock.bind {α β : Type} {m : SolanaM α} {f : α → SolanaM β} (hm : KeepsClock m)
     (hf : ∀ a, KeepsClock (f a)) : KeepsClock (m >>= f) := by
   intro s b s' h
   obtain ⟨a, s1, h1, h2⟩ := bind_ok h
-  rw [hf a s1 b s' h2, hm s a s1 h1]
+  obtain ⟨c1, d1⟩ := hm s a s1 h1
+  obtain ⟨c2, d2⟩ := hf a s1 b s' h2
+  exact ⟨c2.trans c1, d2.trans d1⟩
 
 theorem KeepsClock.ite {α : Type} {c : Prop} [Decidable c] {m n : SolanaM α} (hm : KeepsClock m)
     (hn : KeepsClock n) : KeepsClock (if c then m else n) := by
   split <;> assumption
 
 theorem kc_pure {α : Type} (a : α) : KeepsClock (pure a : SolanaM α) := by
-  intro s b s' h; obtain ⟨-, rfl⟩ := pure_ok h; rfl
+  intro s b s' h; obtain ⟨-, rfl⟩ := pure_ok h; exact ⟨rfl, rfl⟩
 
 theorem kc_require (c : Bool) (e : UInt64) : KeepsClock (SolanaM.require c e) := by
-  intro s b s' h; obtain ⟨-, rfl⟩ := require_ok h; rfl
+  intro s b s' h; obtain ⟨-, rfl⟩ := require_ok h; exact ⟨rfl, rfl⟩
 
 theorem kc_store8 (p : UInt64) (v : UInt8) : KeepsClock (rawStoreU8 p v) := by
-  intro s b s' h; simp only [rawStoreU8, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; rfl
+  intro s b s' h; simp only [rawStoreU8, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; exact ⟨rfl, rfl⟩
 
 theorem kc_store32 (p : UInt64) (v : UInt32) : KeepsClock (rawStoreU32 p v) := by
-  intro s b s' h; simp only [rawStoreU32, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; rfl
+  intro s b s' h; simp only [rawStoreU32, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; exact ⟨rfl, rfl⟩
 
 theorem kc_store64 (p : UInt64) (v : UInt64) : KeepsClock (rawStoreU64 p v) := by
-  intro s b s' h; simp only [rawStoreU64, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; rfl
+  intro s b s' h; simp only [rawStoreU64, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; exact ⟨rfl, rfl⟩
 
 theorem kc_fail {α : Type} (e : UInt64) : KeepsClock (SolanaM.fail e : SolanaM α) := by
   intro s b s' h; simp [SolanaM.fail] at h
 
 theorem kc_load8 (p : UInt64) : KeepsClock (rawLoadU8 p) := by
-  intro s b s' h; cases h; rfl
+  intro s b s' h; cases h; exact ⟨rfl, rfl⟩
 
 theorem kc_load64 (p : UInt64) : KeepsClock (rawLoadU64 p) := by
-  intro s b s' h; cases h; rfl
+  intro s b s' h; cases h; exact ⟨rfl, rfl⟩
 
 theorem kc_alloc (n : UInt64) : KeepsClock (rawStackAlloc n) := by
-  intro s b s' h; simp only [rawStackAlloc, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; rfl
+  intro s b s' h; simp only [rawStackAlloc, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; exact ⟨rfl, rfl⟩
 
 theorem kc_invoke (a b c d e : UInt64) : KeepsClock (sysInvokeSignedC a b c d e) := by
   intro s r s' h
   unfold sysInvokeSignedC at h
   split at h
-  · simp only [SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; rfl
+  · simp only [SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; exact ⟨rfl, rfl⟩
   · dsimp only at h
     split at h
-    · simp only [SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; rfl
-    · simp only [SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; rfl
+    · simp only [SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; exact ⟨rfl, rfl⟩
+    · simp only [SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h; exact ⟨rfl, rfl⟩
 
 /-- Splits a computation into its steps and shows each keeps the clock. -/
 macro "keeps_clock" : tactic => `(tactic| repeat (first
@@ -569,7 +571,7 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
   have q5 := X1.1
   have q6 := X1.2.1
   have hh1 : t1.cpiHandler = s.cpiHandler := X1.2.2.1.trans hh4
-  have ck1 : t1.unixTimestamp = s.unixTimestamp := (kc_transferSigned _ _ _ _ _ _ _ _ _ _ _ _ _ h7).trans ck4
+  have ck1 : t1.unixTimestamp = s.unixTimestamp := (kc_transferSigned _ _ _ _ _ _ _ _ _ _ _ _ _ h7).1.trans ck4
   have ag1 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (b.bvault + 152) → Outside x (b.solVault + 152) →
       t1.mem x = s.mem x := fun x hx o1 o2 => (X1.2.2.2.2.2 x (by omega) o1 o2).trans (O4.2.2 x hx)
   obtain ⟨_, _, h8, k8⟩ := bind_ok k7
@@ -595,7 +597,7 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
   have q7 := X2.1
   have q8 := X2.2.1
   have hh2 : t2.cpiHandler = s.cpiHandler := X2.2.2.1.trans hh1
-  have ck2 : t2.unixTimestamp = s.unixTimestamp := (kc_transferSigned _ _ _ _ _ _ _ _ _ _ _ _ _ h9).trans ck1
+  have ck2 : t2.unixTimestamp = s.unixTimestamp := (kc_transferSigned _ _ _ _ _ _ _ _ _ _ _ _ _ h9).1.trans ck1
   have ag2 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (b.bvault + 152) → Outside x (b.solVault + 152) →
       Outside x (b.leanVault + 152) → Outside x (b.burn + 152) → t2.mem x = s.mem x :=
     fun x hx o1 o2 o3 o4 => (X2.2.2.2.2.2 x (by omega) o3 o4).trans (ag1 x hx o1 o2)
@@ -619,7 +621,7 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
     (fun m hm => by
       rw [rd_of (by omega) (fun x h1 h2 => lm2 x (by omega) (by omega))]
       exact hP m (fun x h1 h2 => by rw [hm x (by omega)]; exact lm2 x (by omega) (by omega))) h10
-  have ck3 : t3.unixTimestamp = s.unixTimestamp := (kc_burnSigned _ _ _ _ _ _ _ _ _ _ _ h10).trans ck2
+  have ck3 : t3.unixTimestamp = s.unixTimestamp := (kc_burnSigned _ _ _ _ _ _ _ _ _ _ _ h10).1.trans ck2
   have hh3 : t3.cpiHandler = s.cpiHandler := H3.trans hh2
   have q3 : t3.stackSp.toNat + 464 = t2.stackSp.toNat := by
     rw [Sp3, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by simp; omega))]; simp; omega
