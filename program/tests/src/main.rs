@@ -1,4 +1,4 @@
-//! The launchpad program (lean-amm at M0) in LiteSVM: Agave's runtime, with the real SPL Token, Token-2022 and associated token
+//! lean-amm's program (build/lean_amm.so, the code the launchpad reuses) in LiteSVM: Agave's runtime, with the real SPL Token, Token-2022 and associated token
 //! account programs. Every amount the program moves is compared with the same formulas worked out
 //! here, every attack it must refuse is tried, and a long random run checks after each step that the
 //! vaults hold exactly what the pool counts.
@@ -712,7 +712,7 @@ fn curves(r: &mut Report, so: &[u8]) {
 }
 
 fn main() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/launchpad.so");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/lean_amm.so");
     let so = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (build it first: see the README)", path.display()));
     assert_eq!(&so[0..4], b"\x7fELF");
     assert_eq!(u32::from_le_bytes(so[48..52].try_into().unwrap()), 3, "not sBPF v3");
