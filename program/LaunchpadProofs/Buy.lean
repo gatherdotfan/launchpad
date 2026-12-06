@@ -558,6 +558,30 @@ theorem buy_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : M
   refine ⟨UInt64.le_iff_toNat_le.mp (by simpa using hlen), hok,
     UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true hg), r, this⟩
 
+/-- The walk's first eleven accounts, from an input the runtime laid out with eleven accounts, none a duplicate:
+where `TradeLayout` says. -/
+theorem tradeLayout_of {s : SvmState} {progId : Ptr} (hP' : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
+    (hn' : (nAcc s).toNat = 11) (hok : TradeOk s progId (walkTrade s 0x400000008)) :
+    TradeLayout s (walkTrade s 0x400000008) := by
+  have nd := hok.nonDup
+  simp only [walkTrade, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at nd
+  obtain ⟨d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10⟩ := nd
+  have g := fun i (hi : i < 10) (hd : s.readU8 (acc s i) = 0xFF) =>
+    acc_spaced hP' (i := i) (j := i + 1) (by omega) (by omega) hd
+  have r0 := acc_inRegion hP' (k := 0) (by omega)
+  have r10 := acc_inRegion hP' (k := 10) (by omega)
+  have len := fun k (hk : k < 11) (hd : s.readU8 (acc s k) = 0xFF) =>
+    (hP'.2 k (by unfold nAcc at hn'; omega)).2 (by unfold nAcc at hn'; omega) hd
+  have gap := (acc_next hP' (k := 3) (by omega)).2 d3
+  unfold Spec.InRegion at r0 r10
+  exact ⟨by rw [hsp]; simp; exact Nat.le_trans (by decide) r0.1, g 0 (by omega) d0, g 1 (by omega) d1,
+    g 2 (by omega) d2, gap, g 4 (by omega) d4, g 5 (by omega) d5, g 6 (by omega) d6, g 7 (by omega) d7,
+    g 8 (by omega) d8, g 9 (by omega) d9, r10.2,
+    UInt64.le_iff_toNat_le.mpr (by have := len 5 (by omega) d5; simp only [UInt64.reduceToNat]; exact this),
+    UInt64.le_iff_toNat_le.mpr (by have := len 6 (by omega) d6; simp only [UInt64.reduceToNat]; exact this),
+    UInt64.le_iff_toNat_le.mpr (by have := len 7 (by omega) d7; simp only [UInt64.reduceToNat]; exact this),
+    UInt64.le_iff_toNat_le.mpr (by have := len 8 (by omega) d8; simp only [UInt64.reduceToNat]; exact this)⟩
+
 /-- The entrypoint: every successful run whose instruction is Buy (byte 5), on an input the runtime laid out,
 from the loader's stack, with SPL Token as specified and Token-2022 as specified for mints with a property `P`
 of their own data that the launch's mint (account 3) has. The accounts are the walk's first eleven
@@ -574,26 +598,7 @@ theorem entrypoint_buy {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt
   have hP' := hP
   entry_intro h hop s hlen hn
   have hn' : (nAcc s).toNat = 11 := by unfold nAcc; rw [hn]; rfl
-  have L : TradeOk s (progIdOf s) (walkTrade s 0x400000008) → TradeLayout s (walkTrade s 0x400000008) := by
-    intro hok
-    have nd := hok.nonDup
-    simp only [walkTrade, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at nd
-    obtain ⟨d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10⟩ := nd
-    have g := fun i (hi : i < 10) (hd : s.readU8 (acc s i) = 0xFF) =>
-      acc_spaced hP' (i := i) (j := i + 1) (by omega) (by omega) hd
-    have r0 := acc_inRegion hP' (k := 0) (by omega)
-    have r10 := acc_inRegion hP' (k := 10) (by omega)
-    have len := fun k (hk : k < 11) (hd : s.readU8 (acc s k) = 0xFF) =>
-      (hP'.2 k (by unfold nAcc at hn'; omega)).2 (by unfold nAcc at hn'; omega) hd
-    have gap := (acc_next hP' (k := 3) (by omega)).2 d3
-    unfold Spec.InRegion at r0 r10
-    exact ⟨by rw [hsp]; simp; exact Nat.le_trans (by decide) r0.1, g 0 (by omega) d0, g 1 (by omega) d1,
-      g 2 (by omega) d2, gap, g 4 (by omega) d4, g 5 (by omega) d5, g 6 (by omega) d6, g 7 (by omega) d7,
-      g 8 (by omega) d8, g 9 (by omega) d9, r10.2,
-      UInt64.le_iff_toNat_le.mpr (by have := len 5 (by omega) d5; simp only [UInt64.reduceToNat]; exact this),
-      UInt64.le_iff_toNat_le.mpr (by have := len 6 (by omega) d6; simp only [UInt64.reduceToNat]; exact this),
-      UInt64.le_iff_toNat_le.mpr (by have := len 7 (by omega) d7; simp only [UInt64.reduceToNat]; exact this),
-      UInt64.le_iff_toNat_le.mpr (by have := len 8 (by omega) d8; simp only [UInt64.reduceToNat]; exact this)⟩
+  have L := fun hok => tradeLayout_of hP' hsp hn' (progId := progIdOf s) hok
   obtain ⟨g0, g1, g2, g3⟩ := buy_ok (by rw [hsp]; decide) L hT hT22 hPm h
   exact ⟨hn, g0, g1, g2, g3⟩
 

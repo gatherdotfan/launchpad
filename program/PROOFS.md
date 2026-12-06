@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 7 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy (`entrypoint_…`) |
+| Layer 2 per instruction (15) | 8 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell (`entrypoint_…`) |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -96,7 +96,8 @@ the user; the reserves, the four fee ledgers and the volume moved by exactly tho
 only on a call signed for the pool's authority. `entrypoint_buy` lifts it to the entrypoint for the walk's
 accounts. One more assumption than Sweep's: Token-2022's `TransferChecked` behaves as specified for mints
 with some property `P` of their own data (`MintLocal`, e.g. "no transfer-fee or transfer-hook extension"),
-and the launch's mint has it.
+and the launch's mint has it. `LaunchpadProofs/Sell.lean` is the same for a sale (`Sold`): the seller gets
+`gross - fee`, at least their minimum, with `gross` Layer 1's `curveSellStep` and the fee on it.
 
 ## L3.1: how lean-svm compiles functions (surveyed from lean-svm's compiler)
 
