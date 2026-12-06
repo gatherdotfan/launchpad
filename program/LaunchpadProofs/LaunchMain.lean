@@ -1,0 +1,664 @@
+import LaunchpadProofs.Launch
+
+/-!
+# Layer 2: Launch, whole
+
+A launch, from the entrypoint: its fourteen accounts, what it checks of them, the authority it derives, the Token-2022
+calls (the metadata, its freezing, the supply minted to the token vault, the minting authority revoked), the pool's
+record, Config's count of launches, and the creator's buy.
+-/
+
+namespace LaunchpadProofs
+
+open LeanSVM LeanSVM.CPI Kit Launchpad LeanAmm
+
+set_option linter.unusedSimpArgs false
+
+/-- A launch's fourteen accounts, in its order. -/
+structure Launch where
+  creator : Ptr
+  mint : Ptr
+  pool : Ptr
+  auth : Ptr
+  vaultA : Ptr
+  vaultB : Ptr
+  lpMint : Ptr
+  cfg : Ptr
+  wsolMint : Ptr
+  sysProg : Ptr
+  tokenProg : Ptr
+  tok22 : Ptr
+  creatorA : Ptr
+  creatorB : Ptr
+
+/-- The launch accounts the walk gives, from the first (the creator). -/
+def walkLaunch (s : SvmState) (creator : Ptr) : Launch :=
+  let w := Spec.skipV s creator
+  ⟨w 0, w 1, w 2, w 3, w 4, w 5, w 6, w 7, w 8, w 9, w 10, w 11, w 12, w 13⟩
+
+/-- The creator buy's eleven accounts, as the program passes them to `curveBuy`. -/
+def Launch.trade (l : Launch) : Trade :=
+  ⟨l.creator, l.pool, l.auth, l.mint, l.wsolMint, l.vaultA, l.vaultB, l.creatorA, l.creatorB, l.tok22, l.tokenProg⟩
+
+/-- Where the fourteen accounts lie (in the state `s` before): above the stack, in order, each at least 10,336 bytes
+after the one before (the mint, plus its data), below the end of memory, and the instruction data at `ixPtr` after
+them; the vaults and the creator's token accounts
+at most 10 MiB long. What the loader's serialization gives for distinct accounts (`launchLayout_nd`). -/
+structure LaunchLayout (s : SvmState) (ixPtr : Ptr) (l : Launch) : Prop where
+  above : s.stackSp.toNat ≤ l.creator.toNat
+  s1 : l.creator.toNat + 10336 ≤ l.mint.toNat
+  s2 : l.mint.toNat + (s.readU64 (l.mint + 80)).toNat + 10336 ≤ l.pool.toNat
+  s3 : l.pool.toNat + 10336 ≤ l.auth.toNat
+  s4 : l.auth.toNat + 10336 ≤ l.vaultA.toNat
+  s5 : l.vaultA.toNat + 10336 ≤ l.vaultB.toNat
+  s6 : l.vaultB.toNat + 10336 ≤ l.lpMint.toNat
+  s7 : l.lpMint.toNat + 10336 ≤ l.cfg.toNat
+  s8 : l.cfg.toNat + 10336 ≤ l.wsolMint.toNat
+  s9 : l.wsolMint.toNat + 10336 ≤ l.sysProg.toNat
+  s10 : l.sysProg.toNat + 10336 ≤ l.tokenProg.toNat
+  s11 : l.tokenProg.toNat + 10336 ≤ l.tok22.toNat
+  s12 : l.tok22.toNat + 10336 ≤ l.creatorA.toNat
+  s13 : l.creatorA.toNat + 10336 ≤ l.creatorB.toNat
+  top : l.creatorB.toNat + 2 ^ 24 < 2 ^ 64
+  ix : l.creatorB.toNat + 10336 ≤ ixPtr.toNat
+  ixTop : ixPtr.toNat + 2 ^ 20 < 2 ^ 64
+  lenVA : s.readU64 (l.vaultA + 80) ≤ 10485760
+  lenVB : s.readU64 (l.vaultB + 80) ≤ 10485760
+  lenCA : s.readU64 (l.creatorA + 80) ≤ 10485760
+  lenCB : s.readU64 (l.creatorB + 80) ≤ 10485760
+
+/-- What Launch checks, all in the state it began in: the instruction data at least 21 bytes, with the name (1 to
+32 bytes), symbol (1 to 10) and URI (at most 200) after them; the fourteen accounts no duplicates; the creator and
+the pool signed; the pool writable, this program's, a pool's size and not yet a pool; Config writable and this
+program's; the System program, SPL Token, Token-2022 and the wSOL mint what they must be; the authority not a signer;
+the mint as `LaunchMintOk` says; the two vaults the authority's empty accounts of the mint and of wSOL; the LP mint
+the authority's, empty. -/
+structure LaunchOk (s : SvmState) (progId ixPtr ixLen : Ptr) (l : Launch) : Prop where
+  nonDup : ∀ a ∈ [l.creator, l.mint, l.pool, l.auth, l.vaultA, l.vaultB, l.lpMint, l.cfg, l.wsolMint, l.sysProg,
+    l.tokenProg, l.tok22, l.creatorA, l.creatorB], s.readU8 a = 0xFF
+  nameLen : 0 < s.mem (ixPtr + 18) ∧ s.mem (ixPtr + 18) ≤ 32
+  symbolLen : 0 < s.mem (ixPtr + 19) ∧ s.mem (ixPtr + 19) ≤ 10
+  uriLen : s.mem (ixPtr + 20) ≤ 200
+  ixLen : 21 + (s.mem (ixPtr + 18)).toNat + (s.mem (ixPtr + 19)).toNat + (s.mem (ixPtr + 20)).toNat ≤ ixLen.toNat
+  creatorSigned : s.readU8 (l.creator + 1) ≠ 0
+  poolSigned : s.readU8 (l.pool + 1) ≠ 0
+  poolWritable : s.readU8 (l.pool + 2) ≠ 0
+  poolOwner : key s (l.pool + 40) = key s progId
+  poolLen : s.readU64 (l.pool + 80) = Launchpad.poolSize
+  poolFresh : s.readU64 (l.pool + 88) = 0
+  cfgWritable : s.readU8 (l.cfg + 2) ≠ 0
+  cfgOk : ConfigOk s l.cfg progId
+  sysProg : key s (l.sysProg + 8) = (0, 0, 0, 0)
+  tokenProg : key s (l.tokenProg + 8) = tokenProgramKey
+  tok22 : key s (l.tok22 + 8) = token2022Key
+  wsolMint : key s (l.wsolMint + 8) = wsolKey
+  authNotSigner : s.readU8 (l.auth + 1) = 0
+  mintOk : LaunchMintOk s l.mint l.auth
+  vaultA : VaultOk s l.vaultA l.mint l.tok22 l.auth
+  vaultB : VaultOk s l.vaultB l.wsolMint l.tokenProg l.auth
+  lpMint : LpMintOk s l.lpMint l.tokenProg l.auth
+
+/-- What a launch did before the creator's buy, from the state `s` before to `t`: the pool's record (`PoolRecord`,
+at the slot the launch ran in); the mint's supply, all in the token vault; the mint's minting authority revoked
+(its 36 bytes zero); the rest of the mint's first 234 bytes (decimals, no freezing authority, the metadata pointer to
+itself) as they were; Config's count of launches up by one; nothing else above the stack changed, outside the
+mint's account and the 10 KiB after its data (the metadata, which Token-2022 wrote there); the clock, and the
+handler, as they were. -/
+structure Launched (s t : SvmState) (l : Launch) (bump : UInt8) : Prop where
+  record : PoolRecord s t (l.pool + 88) (l.cfg + 88) bump l.mint l.wsolMint l.vaultA l.vaultB l.lpMint l.auth
+    l.creator s.slot
+  minted : t.readU64 (l.mint + 88 + 36) = Launchpad.supply
+  vaultGot : t.readU64 (l.vaultA + 88 + 64) = Launchpad.supply
+  revoked : ∀ x : UInt64, (l.mint + 88).toNat ≤ x.toNat → x.toNat < (l.mint + 88).toNat + 36 → t.mem x = 0
+  mintKept : ∀ x : UInt64, (l.mint + 88).toNat + 44 ≤ x.toNat → x.toNat < (l.mint + 88).toNat + 234 →
+    t.mem x = s.mem x
+  launches : (t.readU64 (l.cfg + 88 + 352)).toNat = (s.readU64 (l.cfg + 88 + 352)).toNat + 1
+  frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat →
+    (x.toNat < l.mint.toNat + 72 ∨ l.mint.toNat + 88 + 234 + 10240 ≤ x.toNat) →
+    (x.toNat < l.pool.toNat + 88 ∨ l.pool.toNat + 88 + 328 ≤ x.toNat) →
+    Outside x (l.vaultA + 152) → Outside x (l.cfg + 88 + 352) → t.mem x = s.mem x
+  clock : t.unixTimestamp = s.unixTimestamp ∧ t.slot = s.slot
+  handler : t.cpiHandler = s.cpiHandler
+  stack : s.stackSp.toNat ≤ t.stackSp.toNat + 2400 ∧ t.stackSp.toNat ≤ s.stackSp.toNat
+
+theorem sub_toNat' {a b : UInt64} (h : b.toNat ≤ a.toNat) : (a - b).toNat + b.toNat = a.toNat := by
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr h)]; omega
+
+/-- A `PoolRecord` carries over to states agreeing with these on what it reads: the seven keys and Config's
+parameters in the state before, the record in the state after. -/
+theorem PoolRecord.transport {s s2 t t2 : SvmState} {d c : Ptr} {bump : UInt8}
+    {mint wsolMint vaultA vaultB lpMint auth creator : Ptr} {slot : UInt64}
+    (hd : d.toNat + 2 ^ 20 < 2 ^ 64) (hc : c.toNat + 2 ^ 20 < 2 ^ 64)
+    (q1 : mint.toNat + 2 ^ 20 < 2 ^ 64) (q2 : wsolMint.toNat + 2 ^ 20 < 2 ^ 64) (q3 : vaultA.toNat + 2 ^ 20 < 2 ^ 64)
+    (q4 : vaultB.toNat + 2 ^ 20 < 2 ^ 64) (q5 : lpMint.toNat + 2 ^ 20 < 2 ^ 64) (q6 : auth.toNat + 2 ^ 20 < 2 ^ 64)
+    (q7 : creator.toNat + 2 ^ 20 < 2 ^ 64)
+    (hK : ∀ a ∈ [mint, wsolMint, vaultA, vaultB, lpMint, auth, creator], ∀ x : UInt64, a.toNat + 8 ≤ x.toNat →
+      x.toNat < a.toNat + 40 → s2.mem x = s.mem x)
+    (hC : ∀ x : UInt64, c.toNat + 272 ≤ x.toNat → x.toNat < c.toNat + 296 → s2.mem x = s.mem x)
+    (hT : ∀ x : UInt64, d.toNat ≤ x.toNat → x.toNat < d.toNat + 328 → t2.mem x = t.mem x)
+    (R : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator slot) :
+    PoolRecord s2 t2 d c bump mint wsolMint vaultA vaultB lpMint auth creator slot := by
+  simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at hK
+  obtain ⟨k1, k2, k3, k4, k5, k6, k7⟩ := hK
+  have hD : ∀ o : UInt64, o.toNat ≤ 1024 → (d + o).toNat = d.toNat + o.toNat := fun o ho => by
+    rw [UInt64.toNat_add]; omega
+  have hCc : ∀ o : UInt64, o.toNat ≤ 1024 → (c + o).toNat = c.toNat + o.toNat := fun o ho => by
+    rw [UInt64.toNat_add]; omega
+  have kk : ∀ a : Ptr, a.toNat + 2 ^ 20 < 2 ^ 64 → (∀ x : UInt64, a.toNat + 8 ≤ x.toNat → x.toNat < a.toNat + 40 →
+      s2.mem x = s.mem x) → key s2 (a + 8) = key s (a + 8) := fun a ha h =>
+    key_frame (by rw [UInt64.toNat_add]; simp; omega) fun x h1 h2 => h x (by rw [UInt64.toNat_add] at h1; simp at h1; omega)
+      (by rw [UInt64.toNat_add] at h2; simp at h2; omega)
+  have tk : ∀ o : UInt64, o.toNat + 32 ≤ 328 → key t2 (d + o) = key t (d + o) := fun o ho =>
+    key_frame (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
+      (by rw [hD o (by omega)] at h2; omega)
+  have t64 : ∀ o : UInt64, o.toNat + 8 ≤ 328 → t2.readU64 (d + o) = t.readU64 (d + o) := fun o ho =>
+    rd_of (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
+      (by rw [hD o (by omega)] at h2; omega)
+  have t16 : ∀ o : UInt64, o.toNat + 2 ≤ 328 → t2.readU16 (d + o) = t.readU16 (d + o) := fun o ho =>
+    rd16_of (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
+      (by rw [hD o (by omega)] at h2; omega)
+  have t8 : ∀ o : UInt64, o.toNat < 328 → t2.mem (d + o) = t.mem (d + o) := fun o ho =>
+    hT _ (by rw [hD o (by omega)]; omega) (by rw [hD o (by omega)]; omega)
+  have c16 : ∀ o : UInt64, 272 ≤ o.toNat → o.toNat + 2 ≤ 296 → s2.readU16 (c + o) = s.readU16 (c + o) := fun o h1 h2 =>
+    rd16_of (by rw [hCc o (by omega)]; omega) fun x a b => hC x (by rw [hCc o (by omega)] at a; omega)
+      (by rw [hCc o (by omega)] at b; omega)
+  have c64 : s2.readU64 (c + 288) = s.readU64 (c + 288) :=
+    rd_of (by rw [hCc 288 (by decide)]; simp; omega) fun x a b => hC x (by rw [hCc 288 (by decide)] at a; simp at a; omega)
+      (by rw [hCc 288 (by decide)] at b; simp at b; omega)
+  obtain ⟨f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24,
+    f25, f26, f27, f28⟩ := R
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [← f1, ← UInt64.add_zero d, t64 0 (by decide)]
+  · rw [← f2, t8 8 (by decide)]
+  · rw [← f3, t8 9 (by decide)]
+  · rw [← f4, t8 10 (by decide)]
+  · rw [← f5, t16 12 (by decide)]
+  · rw [tk 16 (by decide), f6, kk mint q1 k1]
+  · rw [tk 48 (by decide), f7, kk wsolMint q2 k2]
+  · rw [tk 80 (by decide), f8, kk vaultA q3 k3]
+  · rw [tk 112 (by decide), f9, kk vaultB q4 k4]
+  · rw [tk 144 (by decide), f10, kk lpMint q5 k5]
+  · rw [tk 176 (by decide), f11, kk auth q6 k6]
+  · rw [← f12, t64 208 (by decide)]
+  · rw [← f13, t64 216 (by decide)]
+  · rw [← f14, t64 232 (by decide)]
+  · rw [t64 240 (by decide), f15, c64]
+  · rw [← f16, t8 256 (by decide)]
+  · rw [← f17, t8 257 (by decide)]
+  · rw [← f18, t8 258 (by decide)]
+  · rw [t16 260 (by decide), f19, c16 272 (by decide) (by decide)]
+  · rw [t16 262 (by decide), f20, c16 274 (by decide) (by decide)]
+  · rw [t16 264 (by decide), f21, c16 276 (by decide) (by decide)]
+  · rw [t16 266 (by decide), f22, c16 278 (by decide) (by decide)]
+  · rw [t16 268 (by decide), f23, c16 282 (by decide) (by decide)]
+  · rw [t16 270 (by decide), f24, c16 284 (by decide) (by decide)]
+  · rw [t16 272 (by decide), f25, c16 286 (by decide) (by decide)]
+  · rw [tk 280 (by decide), f26, kk creator q7 k7]
+  · rw [← f27, t64 312 (by decide)]
+  · rw [t64 320 (by decide), f28, c64]
+
+/-- A curve buy's result carries over the event the launch logs after it: only the logs change. -/
+theorem Bought.logs {s s1 : SvmState} {t : Trade} {g m e o n l f c b r : UInt64} {lg : List String}
+    (B : Bought s s1 t g m e o n l f c b r) : Bought s { s1 with logs := lg } t g m e o n l f c b r :=
+  { phase0 := B.phase0, xOk := B.xOk, yOk := B.yOk, step := B.step, split := B.split, paidOk := B.paidOk,
+    resBOk := B.resBOk, userPaid := B.userPaid, vaultGot := B.vaultGot, vaultPaid := B.vaultPaid,
+    userGot := B.userGot, resA := B.resA, resB := B.resB, creatorOwed := B.creatorOwed,
+    buybackOwed := B.buybackOwed, treasuryOwed := B.treasuryOwed, fees := B.fees, volume := B.volume,
+    phase := B.phase, frame := B.frame, signer := B.signer, stack := B.stack, handler := B.handler }
+
+/-- Launch's result, from the state `s` before to `s'` after (`launch_ok`). -/
+def LaunchDone (s s' : SvmState) (l : Launch) (progId ixPtr ixLen : Ptr) : Prop :=
+  21 ≤ ixLen ∧ LaunchOk s progId ixPtr ixLen l ∧
+  (∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
+    ¬ cs (bytesAt s.mem (l.auth + 8) 32) →
+    createProgramAddress [tagBytes tagAuth, bytesAt s.mem (l.pool + 8) 32, ⟨#[s.mem (ixPtr + 1)]⟩] pid =
+      some (bytesAt s.mem (l.auth + 8) 32)) ∧
+  ∃ t : SvmState, Launched s t l (s.mem (ixPtr + 1)) ∧
+    (s.readU64 (ixPtr + 2) = 0 → s'.mem = t.mem) ∧
+    (0 < s.readU64 (ixPtr + 2) → ∃ out net leg fee cr bb tr,
+      Bought t s' l.trade (s.readU64 (ixPtr + 2)) (s.readU64 (ixPtr + 10)) 0 out net leg fee cr bb tr ∧
+      out ≤ Launchpad.supply / 10000 * (s.readU16 (l.cfg + 88 + 280)).toUInt64)
+
+/-- Away from what a launch writes before its count: the mint's account from its data length on, and the 10 KiB after
+its data; the pool's record; the token vault's balance. -/
+def LFar (mint pool vaultA x : Ptr) : Prop :=
+  (x.toNat < mint.toNat + 72 ∨ mint.toNat + 88 + 234 + 10240 ≤ x.toNat) ∧
+  (x.toNat < pool.toNat + 88 ∨ pool.toNat + 88 + 328 ≤ x.toNat) ∧
+  (x.toNat < vaultA.toNat + 152 ∨ vaultA.toNat + 160 ≤ x.toNat)
+
+/-- The mint's bytes from its decimals to the end of its first 234: a launch leaves them as they were. -/
+def LKept (mint x : Ptr) : Prop := mint.toNat + 88 + 44 ≤ x.toNat ∧ x.toNat < mint.toNat + 88 + 234
+
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 200000000 in
+/-- Launch, whole: for the accounts the input walk gives, a successful launch checked `LaunchOk`; the authority is
+the address `["auth", pool, bump]` derives, unless it signed (Agave's rule); the launch is `Launched`; and then, if
+the instruction asked for a creator buy (more than 0 at byte 2), it is `Bought` (no surcharge, at least the amount at
+byte 10), of at most the cap Config allows; if not, nothing else changed. Token-2022 is assumed to behave as
+specified for the calls a launch makes, and for transfers of the launch's own mint. -/
+theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
+    (hsp : 4096 ≤ s.stackSp.toNat)
+    (hL : (∀ a ∈ [(walkLaunch s a0).creator, (walkLaunch s a0).mint, (walkLaunch s a0).pool, (walkLaunch s a0).auth,
+      (walkLaunch s a0).vaultA, (walkLaunch s a0).vaultB, (walkLaunch s a0).lpMint, (walkLaunch s a0).cfg,
+      (walkLaunch s a0).wsolMint, (walkLaunch s a0).sysProg, (walkLaunch s a0).tokenProg, (walkLaunch s a0).tok22,
+      (walkLaunch s a0).creatorA, (walkLaunch s a0).creatorB], s.readU8 a = 0xFF) →
+      LaunchLayout s ixPtr (walkLaunch s a0))
+    (hA0 : AllocateZeroSpec s.cpiHandler)
+    (hMI : MetadataInitSpec s.cpiHandler token2022Key) (hMU : MetadataUpdateSpec s.cpiHandler token2022Key)
+    (hMT : MintToSpec s.cpiHandler token2022Key) (hRv : RevokeSpec s.cpiHandler token2022Key)
+    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
+    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hP : ∀ m l, P m ((walkLaunch s a0).mint + 88) l)
+    (h : launch a0 progId ixPtr ixLen s = .ok u s') : LaunchDone s s' (walkLaunch s a0) progId ixPtr ixLen := by
+  unfold LaunchDone
+  unfold launch nextDistinct AccountView.requireNonDup checkSystemProg checkTokenProg checkToken2022 checkConfig
+    checkWsolMint isWsol keyIs AccountView.isWritable AccountView.isSigner AccountView.ownerPtr
+    AccountView.dataLen AccountView.dataPtr AccountView.keyPtr loadU64 loadU8 at h
+  run_simp at h
+  simp only [ite_err_ok, SvmStep.ok.injEq, ABI.nonDupMarker, UInt64.add_zero, Bool.and_eq_true,
+    Bool.not_eq_true', Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  have ew : walkLaunch s a0 = ⟨a0, Spec.nextAcc s a0, Spec.nextAcc s (Spec.nextAcc s a0),
+      Spec.skipV s a0 3, Spec.skipV s a0 4, Spec.skipV s a0 5, Spec.skipV s a0 6, Spec.skipV s a0 7,
+      Spec.skipV s a0 8, Spec.skipV s a0 9, Spec.skipV s a0 10, Spec.skipV s a0 11, Spec.skipV s a0 12,
+      Spec.skipV s a0 13⟩ := rfl
+  generalize e1 : Spec.nextAcc s a0 = a1 at *
+  generalize e2 : Spec.nextAcc s a1 = a2 at *
+  generalize e3 : Spec.nextAcc s a2 = a3 at *
+  generalize e4 : Spec.nextAcc s a3 = a4 at *
+  generalize e5 : Spec.nextAcc s a4 = a5 at *
+  generalize e6 : Spec.nextAcc s a5 = a6 at *
+  generalize e7 : Spec.nextAcc s a6 = a7 at *
+  generalize e8 : Spec.nextAcc s a7 = a8 at *
+  generalize e9 : Spec.nextAcc s a8 = a9 at *
+  generalize e10 : Spec.nextAcc s a9 = a10 at *
+  generalize e11 : Spec.nextAcc s a10 = a11 at *
+  generalize e12 : Spec.nextAcc s a11 = a12 at *
+  generalize e13 : Spec.nextAcc s a12 = a13 at *
+  have ew' : walkLaunch s a0 = ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩ := by rw [ew]; subst e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13; rfl
+  clear ew
+  rw [ew'] at hL hP ⊢
+  obtain ⟨hlen, n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, sg0, sg2, wr2, po, pl, pm, cw, co, cl, cm, csys, cT, c22, cW,
+    ⟨⟨⟨⟨nl0, nl1⟩, sl0⟩, sl1⟩, ul⟩, hix, ans, h⟩ := h
+  have nd : ∀ a ∈ [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13], s.readU8 a = 0xFF := by
+    intro a ha
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at ha
+    rcases ha with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | exact n0 | exact n1 | exact n2 | exact n3 | exact n4 | exact n5 | exact n6 | exact n7 | exact n8 | exact n9 | exact n10 | exact n11 | exact n12 | exact n13
+  obtain ⟨hab, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, htop, ixa, ixt, lva, lvb, lca, lcb⟩ := hL nd
+  simp only at hab l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 l12 l13 htop ixa lva lvb lca lcb hP
+  have ans' : s.mem (a3 + 1) = 0 := by simpa using ans
+  have hsys : key s (a9 + 8) = (0, 0, 0, 0) := by
+    simp only [UInt64.or_eq_zero_iff] at csys
+    obtain ⟨⟨⟨z0, z1⟩, z2⟩, z3⟩ := csys
+    simp only [key, UInt64.add_assoc, UInt64.reduceAdd] at z0 z1 z2 z3 ⊢
+    rw [z0, z1, z2, z3]
+  have kT : key s (a10 + 8) = tokenProgramKey := by
+    obtain ⟨⟨⟨z0, z1⟩, z2⟩, z3⟩ := cT
+    simp only [key, tokenProgramKey, UInt64.add_assoc, UInt64.reduceAdd] at z0 z1 z2 z3 ⊢
+    simp only [z0, z1, z2, z3]
+  have k22 : key s (a11 + 8) = token2022Key := by
+    obtain ⟨⟨⟨z0, z1⟩, z2⟩, z3⟩ := c22
+    simp only [key, token2022Key, UInt64.add_assoc, UInt64.reduceAdd] at z0 z1 z2 z3 ⊢
+    simp only [z0, z1, z2, z3]
+  have kW : key s (a8 + 8) = wsolKey := by
+    obtain ⟨⟨⟨z0, z1⟩, z2⟩, z3⟩ := cW
+    simp only [key, wsolKey, UInt64.add_assoc, UInt64.reduceAdd] at z0 z1 z2 z3 ⊢
+    simp only [z0, z1, z2, z3]
+  clear csys cT c22 cW ans ew'
+  have ab : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack s.stackSp a :=
+    fun a h1 h2 => ⟨h1, by omega⟩
+  -- the authority's allocation, and the checks after it, read back in `s`
+  obtain ⟨_, t1, hal, k⟩ := bind_ok h
+  obtain ⟨Asp, Ah, Afr, Apda⟩ := Kit.systemAllocateSigned_ok (by omega) (ab a9 (by omega) (by omega))
+    (ab a3 (by omega) (by omega)) (ab (a2 + 8) (by lin) (by lin)) hA0 hsys hal
+  have AG : AgreeAbove s t1 := fun x hx => Afr x (Or.inr hx)
+  have kc1 := kc_sysAlloc _ _ _ _ _ _ _ _ _ hal
+  have q1 : t1.stackSp.toNat + 200 = s.stackSp.toNat := by
+    rw [Asp]; exact sub_toNat' (b := 200) (by simp; omega)
+  obtain ⟨_, t2, h2, k2⟩ := bind_ok k
+  obtain ⟨e2, MO⟩ := checkLaunchMint_ok h2
+  subst t2
+  obtain ⟨_, t2, h2, k3⟩ := bind_ok k2
+  obtain ⟨e2, VA⟩ := checkVault_ok h2
+  subst t2
+  obtain ⟨_, t2, h2, k4⟩ := bind_ok k3
+  obtain ⟨e2, VB⟩ := checkVault_ok h2
+  subst t2
+  obtain ⟨_, t2, h2, k⟩ := bind_ok k4
+  obtain ⟨e2, VL⟩ := checkLpMint_ok h2
+  subst t2
+  clear k2 k3 k4
+  have MO' := MO.back AG (ab a1 (by omega) (by omega)) (ab a3 (by omega) (by omega))
+  have VA' := VA.back AG (ab a4 (by omega) (by omega)) (ab a1 (by omega) (by omega)) (ab a11 (by omega) (by omega))
+    (ab a3 (by omega) (by omega))
+  have VB' := VB.back AG (ab a5 (by omega) (by omega)) (ab a8 (by omega) (by omega)) (ab a10 (by omega) (by omega))
+    (ab a3 (by omega) (by omega))
+  have VL' := VL.back AG (ab a6 (by omega) (by omega)) (ab a10 (by omega) (by omega)) (ab a3 (by omega) (by omega))
+  have m80 : t1.readU64 (a1 + 80) = 234 := MO.len
+  -- the metadata
+  have ab1 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack t1.stackSp a :=
+    fun a h1 h2 => ⟨by omega, by omega⟩
+  have hb18 := (s.mem (ixPtr + 18)).toNat_lt
+  have hb19 := (s.mem (ixPtr + 19)).toNat_lt
+  have hb20 := (s.mem (ixPtr + 20)).toNat_lt
+  have nl1' := UInt64.le_iff_toNat_le.mp (of_decide_eq_true nl1)
+  have sl1' := UInt64.le_iff_toNat_le.mp (of_decide_eq_true sl1)
+  have ul' := UInt64.le_iff_toNat_le.mp (of_decide_eq_true ul)
+  simp only [UInt8.toNat_toUInt64, UInt64.reduceToNat] at nl1' sl1' ul'
+  obtain ⟨_, t3, h3, k⟩ := bind_ok k
+  obtain ⟨sp3, H3, len3, F3⟩ := metadataInit_ok (by omega) (ab1 a11 (by omega) (by omega))
+    (ab1 a1 (by omega) (by omega)) (ab1 a3 (by omega) (by omega)) (by rw [Ah]; exact hMI)
+    (by rw [AG.key' (by lin) (by lin)]; exact k22) (by simp only [UInt8.toNat_toUInt64]; omega) h3
+  have kc3 := kc_metadataInit _ _ _ _ _ _ _ _ _ _ _ _ _ _ h3
+  have q3 : t3.stackSp.toNat + 768 = t1.stackSp.toNat := by
+    rw [sp3]; exact sub_toNat' (b := 768) (by simp only [UInt64.reduceToNat]; omega)
+  rw [m80] at len3
+  simp only [UInt64.reduceToNat] at len3
+  have off1 : ∀ x : UInt64, (x.toNat < a1.toNat + 72 ∨ a1.toNat + 88 + 234 + 10240 ≤ x.toNat ∨
+      (a1.toNat + 88 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 234)) → OffMint t1 a1 x := fun x hx => by
+    unfold OffMint; rw [m80]; simp only [UInt64.reduceToNat]; omega
+  have G3 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 72 ∨ a1.toNat + 88 + 234 + 10240 ≤ x.toNat ∨
+      (a1.toNat + 88 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 234)) → t3.mem x = s.mem x := fun x hx hm =>
+    (F3 x (by omega) (off1 x hm)).trans (AG x hx)
+  have ab3 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack t3.stackSp a :=
+    fun a h1 h2 => ⟨by omega, by omega⟩
+  obtain ⟨_, t4, h4, k⟩ := bind_ok k
+  obtain ⟨sp4, H4, F4⟩ := metadataFreeze_ok (by omega) (ab3 a11 (by omega) (by omega))
+    (ab3 a1 (by omega) (by omega)) (ab3 a3 (by omega) (by omega)) (by rw [H3, Ah]; exact hMU)
+    (by rw [key_frame (p := a11 + 8) (by lin) fun x h1 h2 => by
+      have e : (a11 + 8).toNat = a11.toNat + 8 := by lin
+      exact G3 x (by omega) (Or.inr (Or.inl (by omega)))]; exact k22) h4
+  have kc4 := kc_metadataFreeze _ _ _ _ _ _ _ _ h4
+  have q4 : t4.stackSp.toNat + 488 = t3.stackSp.toNat := by
+    rw [sp4]; exact sub_toNat' (b := 488) (by simp only [UInt64.reduceToNat]; omega)
+  have m4 : t4.readU64 (a1 + 80) = t3.readU64 (a1 + 80) :=
+    rd_of (a := a1 + 80) (by lin) fun x h1 h2 => by
+      have e : (a1 + 80).toNat = a1.toNat + 80 := by lin
+      exact F4 x (by omega) (by unfold OffMintData; right; left; omega)
+  have G4 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 72 ∨ a1.toNat + 88 + 234 + 10240 ≤ x.toNat ∨
+      (a1.toNat + 88 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 234)) → t4.mem x = s.mem x := fun x hx hm =>
+    (F4 x (by omega) (by
+      unfold OffMintData
+      have e80 : (a1 + 80).toNat = a1.toNat + 80 := by lin
+      omega)).trans (G3 x hx hm)
+  have G4' : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t4.mem x = s.mem x :=
+    fun x hx hf => G4 x hx (by unfold LFar LKept at hf; omega)
+  clear G3 F3 F4 off1
+  -- the supply, minted to the token vault
+  have e_m : (a1 + 124).toNat = a1.toNat + 124 := by lin
+  have e_v : (a4 + 152).toNat = a4.toNat + 152 := by lin
+  have e_d : (a2 + 88).toNat = a2.toNat + 88 := by lin
+  have e_c : (a7 + 88).toNat = a7.toNat + 88 := by lin
+  have ab4 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack t4.stackSp a :=
+    fun a h1 h2 => ⟨by omega, by omega⟩
+  have lenM4 : t4.readU64 (a1 + 80) ≤ 10485760 := by
+    apply UInt64.le_iff_toNat_le.mpr; rw [m4]; simp only [UInt64.reduceToNat]; omega
+  have lenV4 : t4.readU64 (a4 + 80) ≤ 10485760 := by
+    have e : (a4 + 80).toNat = a4.toNat + 80 := by lin
+    rw [rd_of (a := a4 + 80) (by lin) fun x h1 h2 =>
+      G4' x (by omega) (Or.inl (by unfold LFar; omega))]
+    exact lva
+  have k22_4 : key t4 (a11 + 8) = token2022Key := by
+    have e : (a11 + 8).toNat = a11.toNat + 8 := by lin
+    rw [key_frame (p := a11 + 8) (by lin) fun x h1 h2 => G4' x (by omega) (Or.inl (by unfold LFar; omega))]
+    exact k22
+  obtain ⟨_, t5, h5, k⟩ := bind_ok k
+  obtain ⟨M, -, Msp, Mh⟩ := tokenMintToSigned_ok (K := token2022Key) (by omega)
+    (ab4 a11 (by omega) (by omega)) (ab4 a1 (by omega) (by omega)) (ab4 a4 (by omega) (by omega))
+    (ab4 a3 (by omega) (by omega)) (ab4 (a2 + 8) (by lin) (by lin)) (by rw [H4, H3, Ah]; exact hMT)
+    k22_4 (by lin) ⟨lenM4, lenV4⟩ h5
+  obtain ⟨-, -, -, Ms, Md, Mf⟩ := M
+  have kc5 := kc_mintToSigned _ _ _ _ _ _ _ _ _ _ _ h5
+  have q5 : t5.stackSp.toNat + 368 = t4.stackSp.toNat := by
+    rw [Msp]; exact sub_toNat' (b := 368) (by simp only [UInt64.reduceToNat]; omega)
+  have F5 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 124 ∨ a1.toNat + 132 ≤ x.toNat) →
+      (x.toNat < a4.toNat + 152 ∨ a4.toNat + 160 ≤ x.toNat) → t5.mem x = t4.mem x := fun x hx h1 h2 =>
+    Mf x (Or.inr (by omega)) (outside_of (by rw [e_m]; omega) (by lin)) (outside_of (by rw [e_v]; omega) (by lin))
+  have G5 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t5.mem x = s.mem x :=
+    fun x hx hf => (F5 x hx (by unfold LFar LKept at hf; omega) (by unfold LFar LKept at hf; omega)).trans (G4' x hx hf)
+  -- the minting authority, revoked
+  have ab5 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack t5.stackSp a :=
+    fun a h1 h2 => ⟨by omega, by omega⟩
+  have lenM5 : t5.readU64 (a1 + 80) ≤ 10485760 := by
+    have e : (a1 + 80).toNat = a1.toNat + 80 := by lin
+    rw [rd_of (a := a1 + 80) (by lin) fun x h1 h2 => F5 x (by omega) (by omega) (by omega)]
+    exact lenM4
+  have k22_5 : key t5 (a11 + 8) = token2022Key := by
+    have e : (a11 + 8).toNat = a11.toNat + 8 := by lin
+    rw [key_frame (p := a11 + 8) (by lin) fun x h1 h2 => F5 x (by omega) (by omega) (by omega)]
+    exact k22_4
+  obtain ⟨_, t6, h6, k⟩ := bind_ok k
+  obtain ⟨sp6, H6, -, -, R6⟩ := revokeMint_ok (K := token2022Key) (by omega) (ab5 a11 (by omega) (by omega))
+    (ab5 a1 (by omega) (by omega)) (ab5 a3 (by omega) (by omega)) (by rw [Mh, H4, H3, Ah]; exact hRv) k22_5
+    lenM5 h6
+  have kc6 := kc_revokeMint _ _ _ _ _ _ _ _ h6
+  have q6 : t6.stackSp.toNat + 448 = t5.stackSp.toNat := by
+    rw [sp6]; exact sub_toNat' (b := 448) (by simp only [UInt64.reduceToNat]; omega)
+  have G6 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t6.mem x = s.mem x :=
+    fun x hx hf => by
+      rw [R6 x (by omega), ite_eq_right_iff.mpr (fun hh => absurd hh (by unfold LFar LKept at hf; omega))]; exact G5 x hx hf
+  -- the slot, the record, the count
+  obtain ⟨slot, t7, h7, k⟩ := bind_ok k
+  obtain ⟨rfl, SO7, q7⟩ := currentSlot_ok (by omega) h7
+  have G7 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t7.mem x = s.mem x :=
+    fun x hx hf => (SO7.2.2 x (by omega)).trans (G6 x hx hf)
+  obtain ⟨_, t8, h8, k⟩ := bind_ok k
+  have PW := writeLaunchPool_ok (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin)
+    (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) h8
+  have G8 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t8.mem x = s.mem x :=
+    fun x hx hf => (PW.frame x (by rw [e_d]; unfold LFar LKept at hf; omega)).trans (G7 x hx hf)
+  obtain ⟨_, t9, h9, k⟩ := bind_ok k
+  obtain ⟨w, hw, hwo, rfl⟩ := addAt_ok' h9
+  simp only [cLaunches] at hw
+  generalize eT9 : t8.writeU64 (a7 + 88 + 352) (w + 1) = t9 at k
+  clear h9
+  have e_cl : (a7 + 88 + 352).toNat = a7.toNat + 440 := by lin
+  have F9 : ∀ x : UInt64, (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = t8.mem x :=
+    fun x hx => by rw [← eT9]; exact mw64 (by rw [e_cl]; exact hx) (by lin)
+  have F69 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a2.toNat + 88 ∨ a2.toNat + 416 ≤ x.toNat) →
+      (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = t6.mem x := fun x hx h1 h2 =>
+    (F9 x h2).trans ((PW.frame x (by rw [e_d]; omega)).trans (SO7.2.2 x (by omega)))
+  have F59 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 88 ∨ a1.toNat + 124 ≤ x.toNat) →
+      (x.toNat < a2.toNat + 88 ∨ a2.toNat + 416 ≤ x.toNat) →
+      (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = t5.mem x := fun x hx h0 h1 h2 => by
+    rw [F69 x hx h1 h2, R6 x (by omega)]; exact ite_eq_right_iff.mpr (fun hh => absurd hh (by omega))
+  have G9 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) →
+      (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = s.mem x := fun x hx hf hc =>
+    (F9 x hc).trans (G8 x hx hf)
+  -- the clock, the handler, the stack
+  have sl6 : t6.slot = s.slot := by rw [kc6.2, kc5.2, kc4.2, kc3.2, kc1.2]
+  have un6 : t6.unixTimestamp = s.unixTimestamp := by rw [kc6.1, kc5.1, kc4.1, kc3.1, kc1.1]
+  have ck9 : t9.unixTimestamp = s.unixTimestamp ∧ t9.slot = s.slot := by
+    obtain ⟨m, sp, e8⟩ := PW.only; obtain ⟨m', sp', e7⟩ := SO7.1
+    rw [← eT9, e8, e7]; exact ⟨un6, sl6⟩
+  have hd9 : t9.cpiHandler = s.cpiHandler := by
+    rw [← eT9]; exact PW.only.handler.trans (SO7.1.handler.trans (H6.trans (Mh.trans (H4.trans (H3.trans Ah)))))
+  have sp9 : t9.stackSp = t7.stackSp := by rw [← eT9]; exact PW.sp
+  have sp9n : t9.stackSp.toNat = t7.stackSp.toNat := by rw [sp9]
+  rw [sl6] at PW
+  -- the record, as read in `s`
+  have REC : PoolRecord s t9 (a2 + 88) (a7 + 88) (s.mem (ixPtr + 1)) a1 a8 a4 a5 a6 a3 a0 s.slot := by
+    refine PoolRecord.transport (by rw [e_d]; omega) (by rw [e_c]; omega) (by omega) (by omega) (by omega) (by omega)
+      (by omega) (by omega) (by omega) ?_ ?_ ?_ PW.record
+    · simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro x h1 h2 <;>
+        exact (G7 x (by omega) (Or.inl (by unfold LFar; omega))).symm
+    · intro x h1 h2; rw [e_c] at h1 h2; exact (G7 x (by omega) (Or.inl (by unfold LFar; omega))).symm
+    · intro x h1 h2; rw [e_d] at h1 h2; exact F9 x (by omega)
+  -- the supply, minted to the vault
+  have e124 : a1 + 88 + 36 = a1 + 124 := by simp only [UInt64.add_assoc, UInt64.reduceAdd]
+  have e152 : a4 + 88 + 64 = a4 + 152 := by simp only [UInt64.add_assoc, UInt64.reduceAdd]
+  have mint5 : t5.readU64 (a1 + 124) = supply := by
+    have h4s : t4.readU64 (a1 + 124) = 0 := by
+      rw [rd_of (a := a1 + 124) (by lin) fun x h1 h2 => G4 x (by omega) (Or.inr (Or.inr ⟨by omega, by omega⟩))]
+      have := MO'.supply; rwa [e124] at this
+    apply UInt64.toNat_inj.mp; rw [Ms, h4s]; simp
+  have vault5 : t5.readU64 (a4 + 152) = supply := by
+    have h4s : t4.readU64 (a4 + 152) = 0 := by
+      rw [rd_of (a := a4 + 152) (by lin) fun x h1 h2 => G4 x (by omega) (Or.inr (Or.inl (by omega)))]
+      have := VA'.empty; rwa [e152] at this
+    apply UInt64.toNat_inj.mp; rw [Md, h4s]; simp
+  have L : Launched s t9 ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩ (s.mem (ixPtr + 1)) := by
+    refine ⟨REC, ?_, ?_, ?_, ?_, ?_, ?_, ck9, hd9, ?_⟩
+    · show t9.readU64 (a1 + 88 + 36) = supply
+      rw [e124, rd_of (a := a1 + 124) (by lin) fun x h1 h2 => F59 x (by omega) (by omega) (by omega) (by omega)]
+      exact mint5
+    · show t9.readU64 (a4 + 88 + 64) = supply
+      rw [e152, rd_of (a := a4 + 152) (by lin) fun x h1 h2 => F59 x (by omega) (by omega) (by omega) (by omega)]
+      exact vault5
+    · intro x h1 h2
+      dsimp only at h1 h2
+      have e88 : (a1 + 88).toNat = a1.toNat + 88 := by lin
+      show t9.mem x = 0
+      rw [F69 x (by omega) (by omega) (by omega), R6 x (by omega)]
+      exact ite_eq_left_iff.mpr (fun hh => absurd ⟨by omega, by omega⟩ hh)
+    · intro x h1 h2
+      dsimp only at h1 h2
+      have e88 : (a1 + 88).toNat = a1.toNat + 88 := by lin
+      exact G9 x (by omega) (Or.inr ⟨by omega, by omega⟩) (by omega)
+    · show (t9.readU64 (a7 + 88 + 352)).toNat = (s.readU64 (a7 + 88 + 352)).toNat + 1
+      have hs : s.readU64 (a7 + 88 + 352) = w := by
+        rw [← hw, rd_of (a := a7 + 88 + 352) (by lin) fun x h1 h2 =>
+          G8 x (by omega) (Or.inl (by unfold LFar; omega))]
+      rw [← eT9, rd_same, hs, UInt64.toNat_add]
+      simp only [UInt64.reduceToNat] at hwo ⊢; omega
+    · intro x hx hm hp ho hc
+      dsimp only at hx hm hp ho hc
+      have ho' : x.toNat < a4.toNat + 152 ∨ a4.toNat + 160 ≤ x.toNat := by
+        revert ho; simp only [Outside, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, UInt64.toNat_add,
+          UInt64.reduceToNat]; omega
+      have hc' : x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat := by
+        revert hc; simp only [Outside, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, UInt64.toNat_add,
+          UInt64.reduceToNat]; omega
+      exact G9 x hx (Or.inl ⟨hm, hp, ho'⟩) hc'
+    · rw [sp9]; constructor <;> omega
+  -- what was checked
+  have LOK : LaunchOk s progId ixPtr ixLen ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩ := by
+    have hn0 := UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true nl0)
+    have hs0 := UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true sl0)
+    have hx := UInt64.le_iff_toNat_le.mp (of_decide_eq_true hix)
+    simp only [UInt8.toNat_toUInt64, UInt64.reduceToNat, UInt64.toNat_add] at hn0 hs0 hx
+    exact { nonDup := nd
+            nameLen := ⟨UInt8.lt_iff_toNat_lt.mpr (by simp; omega), UInt8.le_iff_toNat_le.mpr (by simp; omega)⟩
+            symbolLen := ⟨UInt8.lt_iff_toNat_lt.mpr (by simp; omega), UInt8.le_iff_toNat_le.mpr (by simp; omega)⟩
+            uriLen := UInt8.le_iff_toNat_le.mpr (by simp; omega)
+            ixLen := by omega
+            creatorSigned := sg0, poolSigned := sg2, poolWritable := wr2, poolOwner := po, poolLen := pl,
+            poolFresh := pm, cfgWritable := cw, cfgOk := ⟨co, cl, cm⟩, sysProg := hsys, tokenProg := kT,
+            tok22 := k22, wsolMint := kW, authNotSigner := ans', mintOk := MO', vaultA := VA', vaultB := VB',
+            lpMint := VL' }
+  -- the creator's buy, read as it was
+  have eix2 : (ixPtr + 2).toNat = ixPtr.toNat + 2 := by lin
+  have eix10 : (ixPtr + 10).toNat = ixPtr.toNat + 10 := by lin
+  have e280 : (a7 + 88 + 280).toNat = a7.toNat + 368 := by lin
+  have hdb : t9.readU64 (ixPtr + 2) = s.readU64 (ixPtr + 2) :=
+    rd_of (by omega) fun x h1 h2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
+  have hdm : t9.readU64 (ixPtr + 10) = s.readU64 (ixPtr + 10) :=
+    rd_of (by omega) fun x h1 h2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
+  have hcap : t9.readU16 (a7 + 88 + 280) = s.readU16 (a7 + 88 + 280) :=
+    rd16_of (by omega) fun x h1 h2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
+  refine ⟨hlen, LOK, Apda, t9, L, ?_, ?_⟩
+  all_goals
+    unfold loadU16 at k
+    simp only [load64_bind, load16_bind, cDevBuyCap] at k
+    rw [hdb, hdm, hcap] at k
+  · intro h0
+    simp only [show ¬ (s.readU64 (ixPtr + 2) > 0) by rw [h0]; decide, ↓reduceIte, pure_bind'] at k
+    obtain ⟨_, s2, hr, kb2⟩ := bind_ok k
+    obtain ⟨-, e2⟩ := require_ok hr
+    rw [e2] at kb2
+    simp only [log64, log64_run, SvmStep.ok.injEq] at kb2
+    obtain ⟨-, hs'⟩ := kb2
+    rw [← hs']
+  · intro h0
+    simp only [show s.readU64 (ixPtr + 2) > 0 from h0, ↓reduceIte] at k
+    obtain ⟨r, s1, hb1, kb1⟩ := bind_ok k
+    obtain ⟨_, s2, hr, kb2⟩ := bind_ok kb1
+    obtain ⟨hc, e2⟩ := require_ok hr
+    rw [e2] at kb2
+    simp only [log64, log64_run, SvmStep.ok.injEq] at kb2
+    obtain ⟨-, hs'⟩ := kb2
+    have rdF : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → LFar a1 a2 a4 a → LFar a1 a2 a4 (a + 7) →
+        a.toNat + 8 ≤ a7.toNat + 440 ∨ a7.toNat + 448 ≤ a.toNat → t9.readU64 a = s.readU64 a :=
+      fun a h0 h1 f0 f7 hc => rd_of h1 fun x x1 x2 => G9 x (by omega) (Or.inl (by
+        have e7 : (a + 7).toNat = a.toNat + 7 := by lin
+        unfold LFar at f0 f7 ⊢; omega)) (by omega)
+    have hLT : LaunchTradeLayout t9 (Launch.trade ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩) := by
+      refine ⟨by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
+        by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
+        by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
+        by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
+        by simp only [Launch.trade]; omega, ?_, ?_, ?_, ?_⟩ <;> simp only [Launch.trade]
+      · have e : (a4 + 80).toNat = a4.toNat + 80 := by lin
+        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lva
+      · have e : (a5 + 80).toNat = a5.toNat + 80 := by lin
+        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lvb
+      · have e : (a12 + 80).toNat = a12.toNat + 80 := by lin
+        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lca
+      · have e : (a13 + 80).toNat = a13.toNat + 80 := by lin
+        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lcb
+    have kk : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat + 2 ^ 20 < 2 ^ 64 → a4.toNat + 160 ≤ a.toNat →
+        a.toNat + 40 ≤ a7.toNat + 440 ∨ a7.toNat + 448 ≤ a.toNat → key t9 (a + 8) = key s (a + 8) :=
+      fun a h0 h1 h2 h3 => by
+        have e : (a + 8).toNat = a.toNat + 8 := by lin
+        exact key_frame (by omega) fun x x1 x2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
+    obtain ⟨net, leg, fee, cr, bb, tr, B⟩ := curveBuyL_ok (s0 := t9) (StackOnly.refl t9) (by omega) (by omega) hLT
+      (by simp only [Launch.trade]; rw [kk a10 (by omega) (by omega) (by omega) (by omega)]; exact kT)
+      (by simp only [Launch.trade]; rw [kk a11 (by omega) (by omega) (by omega) (by omega)]; exact k22)
+      (by rw [hd9]; exact hT) (by rw [hd9]; exact hT22) hP hb1
+    rw [← hs']
+    exact ⟨r, net, leg, fee, cr, bb, tr, B.logs, of_decide_eq_true hc⟩
+
+/-- `LaunchLayout` of the walk from the input's first account, the instruction data after the fourteenth, from the
+fourteen being no duplicates alone. -/
+theorem launchLayout_nd {s : SvmState} (hP' : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
+    (hn' : (nAcc s).toNat = 14)
+    (nd : ∀ a ∈ [(walkLaunch s 0x400000008).creator, (walkLaunch s 0x400000008).mint,
+      (walkLaunch s 0x400000008).pool, (walkLaunch s 0x400000008).auth, (walkLaunch s 0x400000008).vaultA,
+      (walkLaunch s 0x400000008).vaultB, (walkLaunch s 0x400000008).lpMint, (walkLaunch s 0x400000008).cfg,
+      (walkLaunch s 0x400000008).wsolMint, (walkLaunch s 0x400000008).sysProg,
+      (walkLaunch s 0x400000008).tokenProg, (walkLaunch s 0x400000008).tok22,
+      (walkLaunch s 0x400000008).creatorA, (walkLaunch s 0x400000008).creatorB], s.readU8 a = 0xFF) :
+    LaunchLayout s (ixAt s + 8) (walkLaunch s 0x400000008) := by
+  simp only [walkLaunch, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at nd
+  obtain ⟨d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13⟩ := nd
+  have g := fun i (hi : i < 14) (hd : s.readU8 (acc s i) = 0xFF) =>
+    acc_spaced hP' (i := i) (j := i + 1) (by omega) (by omega) hd
+  have r0 := acc_inRegion hP' (k := 0) (by omega)
+  have r13 := acc_inRegion hP' (k := 13) (by omega)
+  have r14 := acc_inRegion hP' (k := 14) (by omega)
+  have len := fun k (hk : k < 14) (hd : s.readU8 (acc s k) = 0xFF) =>
+    (hP'.2 k (by unfold nAcc at hn'; omega)).2 (by unfold nAcc at hn'; omega) hd
+  have gap := (acc_next hP' (k := 1) (by omega)).2 d1
+  have g13 : (acc s 13).toNat + 10336 ≤ (acc s 14).toNat := g 13 (by omega) d13
+  unfold Spec.InRegion at r0 r13 r14
+  have ix8 : (ixAt s + 8).toNat = (acc s 14).toNat + 8 := by
+    unfold ixAt; rw [hn', UInt64.toNat_add]; simp only [UInt64.reduceToNat]; omega
+  exact ⟨by rw [hsp]; simp; exact Nat.le_trans (by decide) r0.1, g 0 (by omega) d0, gap, g 2 (by omega) d2,
+    g 3 (by omega) d3, g 4 (by omega) d4, g 5 (by omega) d5, g 6 (by omega) d6, g 7 (by omega) d7,
+    g 8 (by omega) d8, g 9 (by omega) d9, g 10 (by omega) d10, g 11 (by omega) d11, g 12 (by omega) d12, r13.2,
+    by show (acc s 13).toNat + 10336 ≤ (ixAt s + 8).toNat; rw [ix8]; omega,
+    by show (ixAt s + 8).toNat + 2 ^ 20 < 2 ^ 64; rw [ix8]; omega,
+    UInt64.le_iff_toNat_le.mpr (by have := len 4 (by omega) d4; simp only [UInt64.reduceToNat]; exact this),
+    UInt64.le_iff_toNat_le.mpr (by have := len 5 (by omega) d5; simp only [UInt64.reduceToNat]; exact this),
+    UInt64.le_iff_toNat_le.mpr (by have := len 12 (by omega) d12; simp only [UInt64.reduceToNat]; exact this),
+    UInt64.le_iff_toNat_le.mpr (by have := len 13 (by omega) d13; simp only [UInt64.reduceToNat]; exact this)⟩
+
+/-- The entrypoint: every successful run whose instruction is Launch (byte 4), on an input the runtime laid out,
+from the loader's stack, with the System program allocating as specified, SPL Token as specified, and Token-2022 as
+specified for the calls a launch makes and for transfers of mints with a property `P` that the launch's mint
+(account 1, its data at `acc s 1 + 88`) has whatever its contents. The accounts are the walk's first fourteen
+(`walkLaunch s 0x400000008`); the instruction data at `ixAt s + 8`. -/
+theorem entrypoint_launch {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
+    (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 4)
+    (hP : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
+    (hA0 : AllocateZeroSpec s.cpiHandler)
+    (hMI : MetadataInitSpec s.cpiHandler token2022Key) (hMU : MetadataUpdateSpec s.cpiHandler token2022Key)
+    (hMT : MintToSpec s.cpiHandler token2022Key) (hRv : RevokeSpec s.cpiHandler token2022Key)
+    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
+    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hPm : ∀ m l, P m (acc s 1 + 88) l) :
+    nAcc s = 14 ∧ LaunchDone s s' (walkLaunch s 0x400000008) (progIdOf s) (ixAt s + 8) (s.readU64 (ixAt s)) := by
+  have hP' := hP
+  entry_intro h hop s hlen hn
+  have hn' : (nAcc s).toNat = 14 := by unfold nAcc; rw [hn]; rfl
+  exact ⟨hn, launch_ok (by rw [hsp]; decide) (launchLayout_nd hP' hsp hn') hA0 hMI hMU hMT hRv hT hT22 hPm h⟩
+
+end LaunchpadProofs

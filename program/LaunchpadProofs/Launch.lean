@@ -57,7 +57,10 @@ theorem mw32 {s : SvmState} {a x : UInt64} {v : UInt32} (h : x.toNat < a.toNat �
 
 theorem mw64 {s : SvmState} {a x : UInt64} {v : UInt64} (h : x.toNat < a.toNat ∨ a.toNat + 8 ≤ x.toNat)
     (ha : a.toNat + 8 < 2 ^ 64) : (s.writeU64 a v).mem x = s.mem x :=
-  mem_writeU64_outside_nat s a x v ha h
+  Kit.mem_writeU64_outside s a x v (UInt64.le_iff_toNat_le.mpr (by simp; omega)) (by
+    rcases h with h | h
+    · exact Or.inl (UInt64.lt_iff_toNat_lt.mpr h)
+    · exact Or.inr (UInt64.le_iff_toNat_le.mpr (by rw [UInt64.toNat_add]; simp; omega)))
 
 theorem mcp {st : SvmState} {dst src len x : UInt64} (hd : dst.toNat + len.toNat < 2 ^ 64)
     (hx : x.toNat < dst.toNat ∨ dst.toNat + len.toNat ≤ x.toNat) :
@@ -611,6 +614,7 @@ structure PoolWritten (s t : SvmState) (d c : Ptr) (bump : UInt8) (mint wsolMint
   frame : ∀ x : UInt64, (x.toNat < d.toNat ∨ d.toNat + 328 ≤ x.toNat) → t.mem x = s.mem x
   shares : t.readU64 (d + 224) = s.readU64 (d + 224)
   only : Only s t
+  sp : t.stackSp = s.stackSp
 
 set_option hygiene false in
 /-- The side conditions of `writeLaunchPool_ok`: on the numbers the addresses stand for. -/
@@ -662,7 +666,7 @@ theorem writeLaunchPool_ok {d c : Ptr} {bump : UInt8} {mint wsolMint vaultA vaul
     cCurveFee, cCurveCreator, cSnipeStart, cSnipeSlots, cAmmLp, cAmmProtocol, cAmmCreator, UInt64.add_zero,
     ABI.accKeyOffset, UInt64.add_assoc, UInt64.reduceAdd]
   refine ⟨⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-    ?_, ?_⟩, ?_, ?_, ⟨_, _, rfl⟩⟩
+    ?_, ?_⟩, ?_, ?_, ⟨_, _, rfl⟩, rfl⟩
   all_goals try intro x hx
   all_goals simp (disch := pdisch) only [rd_apart, rd_same, rd_apart8, rd16', kc_rd, mw8, mw16, mw64, kc_mem,
     mem_writeU8_self, mem_w16_lo, rd16_w8, rd16_w16, rd16_w64, kc_rd16, rd16_same, key_w64, key_w8, key_w16, key_kc,

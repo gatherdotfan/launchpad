@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 14 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, OpenPool, InitConfig, BuybackAndBurn (`entrypoint_…`); left: Launch |
+| Layer 2 per instruction (15) | 15 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, OpenPool, InitConfig, BuybackAndBurn, Launch (`entrypoint_…`) |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -153,6 +153,31 @@ each vault paid only on a call signed for its authority. The clock's time is car
 `KeepsClock` (`kc_transferSigned`, `kc_burnSigned`: no call the program makes changes it). Two more assumptions:
 Token-2022's `TransferChecked` and `BurnChecked` for the LEAN mint.
 
+## Layer 2: launch
+
+`LaunchpadProofs/Launch.lean` (the parts) and `LaunchpadProofs/LaunchMain.lean` (the whole). Fourteen accounts
+(`walkLaunch`). `launch_ok` and `entrypoint_launch`: a successful Launch checked `LaunchOk` (the instruction data's
+name, symbol and URI lengths; no duplicates; the creator and the pool signed; the pool this program's, a pool's size
+and fresh; Config; the System program, SPL Token, Token-2022 and the wSOL mint; the authority not a signer; the mint
+as `LaunchMintOk` says: Token-2022's, 234 bytes, supply 0, 6 decimals, its minting authority the pool's authority, no
+freezing authority, one extension, the metadata pointer to itself with no authority; the two vaults and the LP mint
+the authority's, empty). The authority is `["auth", pool, bump]` unless it signed. Then `Launched`: the pool's record
+is exactly `PoolRecord` (every field: the keys given, Config's parameters at the time, the curve's reserves, the
+launch slot); the mint's supply is `supply`, all of it in the token vault; the mint's minting authority is revoked
+(its 36 bytes zero); the rest of the mint's first 234 bytes are as they were; Config's count of launches rose by
+one; nothing else above the stack changed, outside the mint's account and the 10 KiB past its data (where
+Token-2022 writes the metadata); the clock and the handler are as they were. Then the creator's buy: if the
+instruction asks for none (0 at byte 2), nothing else changed; if it asks for one, it is `Bought` (the curve buy of
+`Buy.lean`, with no surcharge, from the state `Launched` describes) of at most Config's cap
+(`supply / 10000 * devBuyCap`).
+
+Four more Token-2022 assumptions, one per call (`MetadataInitSpec`, `MetadataUpdateSpec`, `MintToSpec`,
+`RevokeSpec`; see the table). The metadata calls are specified only by where they may write, not by what: the
+theorem does not state the metadata's contents (name, symbol, URI) or that its update authority is none afterwards.
+The transfer assumption for the creator's buy is `TransferCheckedSpecFor P` with `P` holding of the launch's mint
+whatever its contents (`∀ m l, P m (acc s 1 + 88) l`), because the launch changes that mint before the buy; take
+`P := fun _ d _ => d = acc s 1 + 88`.
+
 ## For auditors
 
 **Reproduce.** From `program/`, with the toolchain in `lean-toolchain`: `make audit`. It builds every proof (Lean's
@@ -181,12 +206,16 @@ names its remaining assumptions as hypotheses; there are no others:
 |---|---|---|
 | `Spec.InputLaidOut s` | the input region is laid out as the loader serializes it (account count, each account in range, data ≤ 10 MiB) | every `entrypoint_…` theorem that calls another program |
 | `s.stackSp = 0x200001000` | the loader's initial stack pointer | same |
-| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, BuybackAndBurn |
-| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022), Deposit and Withdraw (either side), BuybackAndBurn (the LEAN leg) |
+| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, BuybackAndBurn, Launch (the creator's buy) |
+| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022), Deposit and Withdraw (either side), BuybackAndBurn (the LEAN leg); Launch with `∀ m l, P m (acc s 1 + 88) l` in place of `MintLocal` |
 | `MintToSpec h tokenProgramKey` | SPL Token's `MintTo`, when it succeeds: the destination is of the mint, the mint's authority is the one given, and the supply and the destination's balance rise by exactly the amount; nothing else written | Deposit |
+| `MintToSpec h token2022Key` | the same for Token-2022 | Launch (the supply, to the token vault) |
+| `MetadataInitSpec h token2022Key` | Token-2022's token-metadata `Initialize`, when it succeeds: the mint was writable; its data grows by at most 10 KiB; it writes nothing outside the mint's lamports, length and data (grown by at most 10 KiB) and the call's account records, and nothing in the mint's first 234 bytes of data | Launch |
+| `MetadataUpdateSpec h token2022Key` | Token-2022's token-metadata `UpdateAuthority`, when it succeeds: it writes nothing outside the mint's lamports and data, nothing past the data's length, not the length, nothing in the first 234 bytes, and not the call's account records | Launch |
+| `RevokeSpec h token2022Key` | Token-2022's `SetAuthority` of the minting authority to none, when it succeeds: the mint was writable, at least 82 bytes, its minting authority set to the authority given; it zeroes those 36 bytes and writes nothing else | Launch |
 | `BurnSpec h tokenProgramKey` | SPL Token's `Burn`, when it succeeds: the account is of the mint and owned by the authority given, held the amount, and its balance and the supply fall by exactly it; nothing else written | Withdraw |
 | `BurnCheckedSpecFor P h token2022Key` | Token-2022's `BurnChecked(amount, decimals)`, when it succeeds, for mints satisfying `P` (the LEAN mint, with `MintLocal`): what `BurnSpec` says, and the decimals given are the mint's. Unlike the System specs, lean-svm's `defaultCpiHandler` does not model this instruction, so no model is shown to meet it | BuybackAndBurn |
-| `AllocateZeroSpec h` | the System program's `Allocate` of zero bytes, when it succeeds, writes nothing outside its account's 56-byte info record | OpenPool, InitConfig |
+| `AllocateZeroSpec h` | the System program's `Allocate` of zero bytes, when it succeeds, writes nothing outside its account's 56-byte info record | OpenPool, InitConfig, Launch |
 | `AllocateSpec h` | the System program's `Allocate(space)`, when it succeeds (the call's info below the account's record, its length field below its data): the account was writable and empty, space ≤ 10 KiB; both length copies become the space, that much data is zeroed, nothing else written. lean-svm's `defaultCpiHandler` meets it (`defaultCpiHandler_allocate`) | InitConfig |
 | `AssignSpec h` | the System program's `Assign(owner)`, when it succeeds (the owner bytes below the account's owner field): the account was writable, its owner becomes those 32 bytes, nothing else written. `defaultCpiHandler` meets it (`defaultCpiHandler_assign`) | InitConfig |
 | `(s.readU64 (ixAt s)).toNat ≤ 10240` | the instruction data is at most 10 KiB (the runtime's limit for a call's data); places the program id past the accounts | InitConfig |
