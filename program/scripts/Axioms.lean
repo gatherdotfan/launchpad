@@ -24,3 +24,4 @@ import Launchpad.Verify
 #print axioms Launchpad.Verify.surcharge_le
 #print axioms Launchpad.Verify.surcharge_antitone
 #print axioms Launchpad.Verify.curveSellStep_ok
+#print axioms Launchpad.Verify.curveBuyStep_ok
