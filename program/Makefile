@@ -35,6 +35,9 @@ test: build/launchpad.so build/lean_amm.so
 	cargo run --release --manifest-path tests/Cargo.toml --bin launchpad
 	cargo run --release --manifest-path tests/Cargo.toml --bin launchpad-tests
 
+audit:
+	bash scripts/audit.sh
+
 proofs:
 	$(LAKE) build LaunchpadProofs
 	$(LAKE) env lean scripts/Axioms.lean
@@ -101,4 +104,4 @@ spec-check: refine-ex
 	RUNNER=spec-image scripts/refine-ex.sh build/lsvm/mutated $(IMAGE)
 	REFINE=spec-image scripts/refine.sh build/refine/cases $(IMAGE)
 
-.PHONY: test proofs refine refine-ex onchain built-words verify-image web proven autoproof spec-check
+.PHONY: test audit proofs refine refine-ex onchain built-words verify-image web proven autoproof spec-check

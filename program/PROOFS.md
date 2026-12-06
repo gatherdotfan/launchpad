@@ -102,6 +102,43 @@ and the launch's mint has it. `LaunchpadProofs/Sell.lean` is the same for a sale
 the rest swapped; `SwapOutDone`: the swap, then the fee from the SOL out), the swap lean-amm's `swapStep`;
 side A's token program SPL Token or Token-2022 (`TransferCheckedSpecFor` for whichever it is).
 
+## For auditors
+
+**Reproduce.** From `program/`, with the toolchain in `lean-toolchain`: `make audit`. It builds every proof (Lean's
+kernel checks each one), fails on any `sorry`, `admit`, `axiom`, `native_decide`, `implemented_by`, `extern`,
+`unsafe`, `opaque` or `partial def` in `LaunchpadProofs/` and `Launchpad/Verify.lean`, and fails unless every
+launchpad theorem in `scripts/Axioms.lean` rests on `propext`, `Classical.choice` and `Quot.sound` only. lean-amm's
+own `LeanAmm.Verify` theorems are printed there for comparison; they also rest on `bv_decide`'s native
+certificates, which is why the launchpad re-proves the one it uses (`LaunchpadProofs/AmmMath.lean`).
+
+**What is proven, and what is not yet.**
+* Layer 2's theorems are about the Lean source, `Launchpad.entrypoint`, run by lean-svm's `SolanaM` semantics.
+  They say nothing yet about `build/launchpad.so`: that is Layer 3, not started (see the tracker). Until it is
+  done, a compiler bug in lean-svm would not be caught by these proofs.
+* They are partial-correctness statements: *if* an instruction succeeds, then the stated checks held and exactly
+  the stated changes happened. They do not claim that a valid request succeeds (a failed instruction changes
+  nothing on Solana).
+* "Nothing else changed" (each theorem's `frame`) covers every byte at or above the stack pointer, which
+  includes every account's lamports, owner, flags and data, not only the fields named.
+* Instructions not yet proven at Layer 2: see the tracker.
+
+**Trust base.** Lean's kernel; lean-svm's model of the runtime (`SvmState`, `SolanaM`, syscalls, the CPI handler
+as a function of memory); lean-solana-kit's lemmas (themselves kernel-checked, standard axioms). Each theorem
+names its remaining assumptions as hypotheses; there are no others:
+
+| Hypothesis | Meaning | Used by |
+|---|---|---|
+| `Spec.InputLaidOut s` | the input region is laid out as the loader serializes it (account count, each account in range, data ≤ 10 MiB) | every `entrypoint_…` theorem that calls another program |
+| `s.stackSp = 0x200001000` | the loader's initial stack pointer | same |
+| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap |
+| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022) |
+| `AgaveSigners` | Agave's rule for which signatures a CPI may carry | only the `signer` conclusions |
+
+**Where to look.** `LaunchpadProofs/Checks.lean` (the input walk `acc`, `nAcc`, `opOf`, `progIdOf`, and the entry
+tactic), `Layout.lean` (account spacing from `InputLaidOut`), then one file per instruction; each ends with its
+`entrypoint_…` theorem. The `Hold` wrapper in `Buy.lean` is the identity (`def Hold (p : Prop) : Prop := p`); it
+only keeps `omega` from case-splitting on Layer 1 facts.
+
 ## L3.1: how lean-svm compiles functions (surveyed from lean-svm's compiler)
 
 * A source function becomes an sBPF function of its own when it is `@[noinline]` (or a size/count heuristic
