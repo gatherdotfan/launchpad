@@ -1,0 +1,7 @@
+Launchpad (working name)
+Copyright 2026 the Launchpad contributors
+
+This product will include code derived from lean-amm (https://github.com/MidTermDev/lean-amm),
+Copyright 2026 MidTermDev and contributors, licensed under the Apache License 2.0, which is itself built with
+lean-svm (https://github.com/aeyakovenko/lean-svm), the Lean 4 to Solana sBPF compiler by Anatoly Yakovenko,
+licensed under the Apache License 2.0.

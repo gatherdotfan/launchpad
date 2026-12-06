@@ -1,0 +1,41 @@
+# ---------------------------------------------------------------- secrets: never commit
+# Solana keypairs (program, keeper, mint stock, wallets). Keep them outside the repo when you can.
+keys/
+*.keypair.json
+*-keypair.json
+keypair*.json
+id.json
+wallet*.json
+deploy-key*.json
+program-keypair.json
+mint-keys/
+vanity/
+# environment files (Helius RPC URL, Pinata JWT, keeper config)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+.secrets/
+
+# ---------------------------------------------------------------- build output
+.lake/
+build/
+target/
+node_modules/
+dist/
+web/app.js
+*.so
+
+# ---------------------------------------------------------------- tooling and OS
+.DS_Store
+.vscode/
+.idea/
+*.log
+.claude/settings.local.json
+
+# ---------------------------------------------------------------- private documents (not published yet)
+docs/SPEC.md
+private/

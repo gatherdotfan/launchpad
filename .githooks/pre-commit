@@ -1,0 +1,16 @@
+#!/bin/sh
+# Refuses a commit whose staged changes contain a secret (keypairs, API keys, seed phrases, tokens).
+# Enable once per clone:   git config core.hooksPath .githooks
+# Needs gitleaks:          brew install gitleaks   (or https://github.com/gitleaks/gitleaks/releases)
+set -eu
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, so this commit cannot be checked for secrets." >&2
+  echo "Install it (brew install gitleaks) and commit again." >&2
+  exit 1
+fi
+if ! gitleaks git --staged --redact --no-banner --config .gitleaks.toml; then
+  echo "" >&2
+  echo "pre-commit: a possible secret is staged. Remove it (git restore --staged <file>), keep it out of the repo," >&2
+  echo "and if it was real, treat it as leaked: rotate the key." >&2
+  exit 1
+fi
