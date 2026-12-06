@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 8 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell (`entrypoint_…`) |
+| Layer 2 per instruction (15) | 9 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap (`entrypoint_…`) |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -98,6 +98,9 @@ accounts. One more assumption than Sweep's: Token-2022's `TransferChecked` behav
 with some property `P` of their own data (`MintLocal`, e.g. "no transfer-fee or transfer-hook extension"),
 and the launch's mint has it. `LaunchpadProofs/Sell.lean` is the same for a sale (`Sold`): the seller gets
 `gross - fee`, at least their minimum, with `gross` Layer 1's `curveSellStep` and the fee on it.
+`LaunchpadProofs/Swap.lean`: a graduated pool's swap, both directions (`SwapInDone`: the fee from the SOL in,
+the rest swapped; `SwapOutDone`: the swap, then the fee from the SOL out), the swap lean-amm's `swapStep`;
+side A's token program SPL Token or Token-2022 (`TransferCheckedSpecFor` for whichever it is).
 
 ## L3.1: how lean-svm compiles functions (surveyed from lean-svm's compiler)
 
