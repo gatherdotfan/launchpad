@@ -55,14 +55,14 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | Item | State |
 |---|---|
 | Layer 1: feeSplit, surcharge, curve sell, curve buy | done, standard axioms only |
-| Layer 1: lean-amm's swap, deposit, withdraw steps | done upstream (AmmProofs.Checks, kernel-checked) |
+| Layer 1: lean-amm's swap, deposit, withdraw steps | re-proven on the kit's multiply-and-divide (`LaunchpadProofs/AmmMath.lean`), standard axioms only |
 | L3.1 conventions | surveyed (below) |
 | L3.2 FunRefines | |
 | L3.3 refine_fun | |
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 9 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap (`entrypoint_…`) |
+| Layer 2 per instruction (15) | 11 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw (`entrypoint_…`); left: BuybackAndBurn, OpenPool, Launch, InitConfig |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -102,6 +102,20 @@ and the launch's mint has it. `LaunchpadProofs/Sell.lean` is the same for a sale
 the rest swapped; `SwapOutDone`: the swap, then the fee from the SOL out), the swap lean-amm's `swapStep`;
 side A's token program SPL Token or Token-2022 (`TransferCheckedSpecFor` for whichever it is).
 
+## Layer 2: deposits and withdrawals
+
+`LaunchpadProofs/Liquidity.lean`. Fourteen accounts, the last two (each side's token program) possibly
+duplicates: `walkLiq` is the walk with the program's own resolution of those (`tokenProgramAt_ok`), so the
+theorems are still about the walk's accounts, not chosen ones. `deposit_ok`: the first deposit
+(`FirstDeposit`: the mints' owner, initialization and decimals checked, `firstShares` above the 1,000 locked) or a
+later one (`LaterDeposit`: lean-amm's `depositStep`), then `Deposited` (the two payments in, the LP minted, the
+record, the frame, the signer). `withdraw_ok`: the pool's locked shares stay (`shares ≤ supply − locked`),
+lean-amm's `withdrawStep`, then `Withdrawn` (the LP burned from the user's own LP account, the two payments out,
+the record, the frame, the signer). Two more token-program assumptions, for the LP mint (SPL Token):
+`Kit.MintToSpec` and `Kit.BurnSpec`. Both sides' token programs may be Token-2022, so both mints are assumed to
+have `P`. Not restated: `firstShares`'s value (an integer square root; the theorem names the program's function)
+and the result of the first deposit's walk over Token-2022 extensions (proven only to read nothing but the mint).
+
 ## For auditors
 
 **Reproduce.** From `program/`, with the toolchain in `lean-toolchain`: `make audit`. It builds every proof (Lean's
@@ -130,8 +144,10 @@ names its remaining assumptions as hypotheses; there are no others:
 |---|---|---|
 | `Spec.InputLaidOut s` | the input region is laid out as the loader serializes it (account count, each account in range, data ≤ 10 MiB) | every `entrypoint_…` theorem that calls another program |
 | `s.stackSp = 0x200001000` | the loader's initial stack pointer | same |
-| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap |
-| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022) |
+| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw |
+| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022), Deposit and Withdraw (either side) |
+| `MintToSpec h tokenProgramKey` | SPL Token's `MintTo`, when it succeeds: the destination is of the mint, the mint's authority is the one given, and the supply and the destination's balance rise by exactly the amount; nothing else written | Deposit |
+| `BurnSpec h tokenProgramKey` | SPL Token's `Burn`, when it succeeds: the account is of the mint and owned by the authority given, held the amount, and its balance and the supply fall by exactly it; nothing else written | Withdraw |
 | `AgaveSigners` | Agave's rule for which signatures a CPI may carry | only the `signer` conclusions |
 
 **Where to look.** `LaunchpadProofs/Checks.lean` (the input walk `acc`, `nAcc`, `opOf`, `progIdOf`, and the entry
