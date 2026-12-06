@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 5 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep (`entrypoint_…`) |
+| Layer 2 per instruction (15) | 6 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim (`entrypoint_…`) |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
