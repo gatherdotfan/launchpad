@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 11 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw (`entrypoint_…`); left: BuybackAndBurn, OpenPool, Launch, InitConfig |
+| Layer 2 per instruction (15) | 12 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, OpenPool (`entrypoint_…`); left: BuybackAndBurn, Launch, InitConfig |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -116,6 +116,15 @@ the record, the frame, the signer). Two more token-program assumptions, for the 
 have `P`. Not restated: `firstShares`'s value (an integer square root; the theorem names the program's function)
 and the result of the first deposit's walk over Token-2022 extensions (proven only to read nothing but the mint).
 
+## Layer 2: opening a pool
+
+`LaunchpadProofs/OpenPool.lean`. Eleven accounts, side A's token program possibly a duplicate of SPL Token
+(`walkOpen`). `openPool_ok`: every check, in the state before (`OpenOk`, with the vaults' and the LP mint's in full:
+`VaultOk`, `LpMintOk`); the authority is the address `["auth", pool, bump]` derives unless it signed
+(`Kit.systemAllocateSigned_ok`); and the state after is *exactly* `openedPool` of the state the authority's
+zero-byte allocation left, a state that differs from the one before only in the 200 bytes below the stack. One more
+assumption: `Kit.AllocateZeroSpec`.
+
 ## For auditors
 
 **Reproduce.** From `program/`, with the toolchain in `lean-toolchain`: `make audit`. It builds every proof (Lean's
@@ -148,6 +157,7 @@ names its remaining assumptions as hypotheses; there are no others:
 | `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022), Deposit and Withdraw (either side) |
 | `MintToSpec h tokenProgramKey` | SPL Token's `MintTo`, when it succeeds: the destination is of the mint, the mint's authority is the one given, and the supply and the destination's balance rise by exactly the amount; nothing else written | Deposit |
 | `BurnSpec h tokenProgramKey` | SPL Token's `Burn`, when it succeeds: the account is of the mint and owned by the authority given, held the amount, and its balance and the supply fall by exactly it; nothing else written | Withdraw |
+| `AllocateZeroSpec h` | the System program's `Allocate` of zero bytes, when it succeeds, writes nothing outside its account's 56-byte info record | OpenPool |
 | `AgaveSigners` | Agave's rule for which signatures a CPI may carry | only the `signer` conclusions |
 
 **Where to look.** `LaunchpadProofs/Checks.lean` (the input walk `acc`, `nAcc`, `opOf`, `progIdOf`, and the entry
