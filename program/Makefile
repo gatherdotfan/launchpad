@@ -1,5 +1,6 @@
 # make          the program: build/launchpad.so (needs Lean 4.36: lean-toolchain)
-# make test     run it in LiteSVM (Agave's runtime) against every check in tests/
+# make test     run it in LiteSVM (Agave's runtime): tests/src/bin/launchpad.rs, then lean-amm's own
+#               tests (tests/src/main.rs) on lean-amm's unchanged program, build/lean_amm.so
 # make proofs   what each theorem of LeanAmm.Math rests on
 # make refine IMAGE=<leanClient>/build/image   the compiled program against its Lean source, on every input
 #               the tests give it and on mutations of them: same exit, same bytes left (scripts/refine.sh). The
@@ -17,23 +18,31 @@
 KIT ?= .lake/packages/lean-solana-kit
 LAKE ?= lake
 
-build/launchpad.so: LeanAmm.lean LeanAmm/*.lean lakefile.toml lean-toolchain
+build/launchpad.so: Launchpad.lean Launchpad/*.lean LeanAmm.lean LeanAmm/*.lean lakefile.toml lean-toolchain
 	$(LAKE) build
 	mkdir -p build
-	$(LAKE) exe lean-svm build LeanAmm.Program LeanAmm.entrypoint -o build/launchpad.so
+	$(LAKE) exe lean-svm build Launchpad.Program Launchpad.entrypoint -o build/launchpad.so
 	sha256sum build/launchpad.so
 
-test: build/launchpad.so
-	cargo run --release --manifest-path tests/Cargo.toml
+# lean-amm's own program, unchanged: the code the launchpad reuses, and what lean-amm's proofs are about
+build/lean_amm.so: LeanAmm.lean LeanAmm/*.lean lakefile.toml lean-toolchain
+	$(LAKE) build LeanAmm
+	mkdir -p build
+	$(LAKE) exe lean-svm build LeanAmm.Program LeanAmm.entrypoint -o build/lean_amm.so
+	sha256sum build/lean_amm.so
+
+test: build/launchpad.so build/lean_amm.so
+	cargo run --release --manifest-path tests/Cargo.toml --bin launchpad
+	cargo run --release --manifest-path tests/Cargo.toml --bin launchpad-tests
 
 proofs:
 	$(LAKE) env lean scripts/Axioms.lean
 
 REFINE ?= refine2
-refine: build/launchpad.so
+refine: build/lean_amm.so
 	$(LAKE) build refine refine2
 	rm -rf build/refine && mkdir -p build/refine/cases
-	CAPTURE_DIR=$(CURDIR)/build/refine/cases cargo run --release --manifest-path tests/Cargo.toml > /dev/null
+	CAPTURE_DIR=$(CURDIR)/build/refine/cases cargo run --release --manifest-path tests/Cargo.toml --bin launchpad-tests > /dev/null
 	node scripts/refine-mutate.mjs build/refine/cases build/refine/mutated 2 1
 	REFINE=$(REFINE) scripts/refine.sh build/refine/cases $(IMAGE)
 	REFINE=$(REFINE) scripts/refine.sh build/refine/mutated $(IMAGE)
@@ -42,7 +51,7 @@ onchain: build/launchpad.so
 	$(LAKE) build
 	scripts/onchain.sh $(PROGRAM) $(or $(URL),mainnet-beta)
 
-built-words: build/launchpad.so
+built-words: build/lean_amm.so
 	KIT=$(KIT) scripts/built-words.sh
 
 verify-image:

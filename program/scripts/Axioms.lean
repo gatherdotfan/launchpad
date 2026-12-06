@@ -1,5 +1,6 @@
 import LeanAmm.Math
 import LeanAmm.Verify
+import Launchpad.Verify
 -- What each theorem rests on. LeanAmm.Math: Lean's own axioms (propext, Quot.sound), no sorry.
 -- LeanAmm.Verify: those, Classical.choice, and lean-svm's specification of its 128-bit multiply-and-
 -- divide, whose bit-level lemmas lean-svm proved with bv_decide (a SAT solver whose certificates Lean
@@ -17,3 +18,9 @@ import LeanAmm.Verify
 #print axioms LeanAmm.Verify.swapStep_ok
 #print axioms LeanAmm.Verify.depositStep_ok
 #print axioms LeanAmm.Verify.withdrawStep_ok
+-- The launchpad's own arithmetic (Launchpad.Verify), as lean-svm runs it
+#print axioms Launchpad.Verify.feeSplit_ok
+#print axioms Launchpad.Verify.surcharge_zero
+#print axioms Launchpad.Verify.surcharge_le
+#print axioms Launchpad.Verify.surcharge_antitone
+#print axioms Launchpad.Verify.curveSellStep_ok
