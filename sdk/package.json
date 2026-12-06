@@ -1,0 +1,8 @@
+{
+  "name": "@launchpad/sdk",
+  "private": true,
+  "type": "module",
+  "main": "launchpad.js",
+  "exports": { ".": "./launchpad.js" },
+  "dependencies": { "@solana/web3.js": "1.98.4", "buffer": "6.0.3" }
+}

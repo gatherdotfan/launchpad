@@ -335,8 +335,8 @@
   .pcts button { flex: 1; }
 
   /* toasts */
-  #toasts { position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); display: grid; gap: 10px; z-index: 60; width: min(380px, calc(100vw - 32px)); }
-  .toast { background: var(--paper); color: var(--ink); padding: 14px 16px; box-shadow: 6px 6px 0 var(--deep); display: grid; gap: 4px; border-left: 4px solid var(--accent); font-size: 14px; }
+  #toasts { position: fixed; left: max(16px, env(safe-area-inset-left)); bottom: max(16px, env(safe-area-inset-bottom)); display: grid; gap: 10px; z-index: 60; width: min(380px, calc(100vw - 32px)); }
+  .toast { cursor: pointer; background: var(--paper); color: var(--ink); padding: 14px 16px; box-shadow: 6px 6px 0 var(--deep); display: grid; gap: 4px; border-left: 4px solid var(--accent); font-size: 14px; }
   .toast b { font-weight: 600; }
   .toast.ok { border-color: var(--ok); } .toast.bad { border-color: var(--bad); }
   .toast a { color: var(--accent); }
@@ -367,16 +367,38 @@
     .trust { font-size: 13px; }
   }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+  /* ---------------- launchpad additions */
+  .home-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 18px; margin-bottom: 22px; }
+  .home-head h1 { font-family: var(--display); font-weight: 650; font-size: clamp(34px, 5vw, 54px); line-height: 1; letter-spacing: -.03em; margin: 0 0 8px; }
+  .home-head p { margin: 0; color: var(--on-2); max-width: 560px; }
+  .lcard .ph, .tk-head .ph { font-family: var(--display); }
+  .phase { font: 11px var(--pixel); text-transform: uppercase; padding: 3px 6px; background: var(--paper-3); color: var(--ink-2); }
+  .phase.amm { background: var(--ok); color: #fff; }
+  .chart-svg { width: 100%; height: 320px; display: block; }
+  .chart-svg text { font: 11px var(--mono); fill: var(--ink-3); }
+  .devw { display: grid; gap: 10px; background: var(--paper-2); padding: 12px; }
+  .devw code { font: 12px var(--mono); overflow-wrap: anywhere; }
+  .warnbox { background: color-mix(in srgb, var(--warn) 14%, var(--paper)); color: var(--ink); padding: 10px 12px; font-size: 13px; }
+  .badbox { background: color-mix(in srgb, var(--bad) 12%, var(--paper)); color: var(--bad); padding: 10px 12px; font-size: 13px; }
+  .claimrow { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: var(--paper); color: var(--ink); padding: 14px 18px; }
+  .claimrow .go { width: auto; margin: 0; height: 42px; padding: 0 18px; font-size: 15px; }
+  .liq { padding: 16px; display: grid; gap: 10px; }
+  .liq h3 { margin: 0; font: 600 18px var(--display); }
+  .burnlist { display: grid; gap: 8px; }
+  .localbar { background: var(--warn); color: #000; text-align: center; font-size: 13px; padding: 4px; }
 </style>
 </head>
 <body>
+<div class="localbar" id="localBar" hidden>Local validator: test SOL and test tokens only. Nothing here is real.</div>
 <header class="nav" id="nav">
   <div class="wrap">
-    <a class="brand" href="#swap" aria-label="Launchpad"><img src="logo.svg" alt=""><span>LAUNCHPAD</span></a>
+    <a class="brand" href="#/" aria-label="Launchpad"><img src="logo.svg" alt=""><span>LAUNCHPAD</span></a>
     <nav class="tabs" aria-label="Sections">
-      <a href="#swap" data-view="swap">Swap</a>
-      <a href="#pools" data-view="pools">Pools</a>
-      <a href="#create" data-view="create">Create</a>
+      <a href="#/" data-view="home">Coins</a>
+      <a href="#/launch" data-view="launch">Launch</a>
+      <a href="#/burn" data-view="burn">Burn</a>
+      <a href="#/me" data-view="me">My launches</a>
     </nav>
     <button class="iconbtn" id="theme" type="button" aria-label="Switch between blue and night" title="Theme">
       <svg viewBox="0 0 7 7" aria-hidden="true"><path fill="currentColor" d="M2 0h3v1H2zM1 1h1v1H1zM0 2h1v3H0zM1 5h1v1H1zM2 6h3v1H2zM5 5h1v1H5zM6 4h1v1H6zM3 1h1v1H3zM2 2h1v3H2zM3 5h2v1H3z"/></svg>
@@ -389,178 +411,183 @@
 </header>
 
 <main class="wrap">
-  <!-- ======================= swap ======================= -->
-  <section class="view" id="view-swap" aria-labelledby="swapTitle">
-    <div class="swap-wrap">
-      <div class="hero-line">
-        <h1 id="swapTitle">Swap on a market written in Lean.</h1>
-        <p>0% platform fee. The program's arithmetic is proven, and its build is verified on Solscan.</p>
-      </div>
-      <div class="card swap">
-        <div class="swap-head">
-          <span class="tag">swap</span>
-          <button class="slipchip" id="slipBtn" type="button" aria-label="Slippage settings">
-            <svg viewBox="0 0 8 8" aria-hidden="true"><path fill="currentColor" d="M3 0h2v1h1v1h1v2H6v1h1v2H6v1H5v-1H3v1H2V7H1V5h1V4H1V2h1V1h1zm0 3v2h2V3z"/></svg>
-            <span id="slipLabel">0.5% slippage</span>
-          </button>
-        </div>
-        <div class="box">
-          <div class="row"><label for="swapIn">You pay</label><span class="sub bal num" id="swapBalWrap"></span></div>
-          <div class="row">
-            <input class="amt" id="swapIn" inputmode="decimal" autocomplete="off" placeholder="0" aria-label="Amount you pay">
-            <button class="tok" id="swapInBtn" type="button"></button>
-          </div>
-          <div class="sub"><span class="num" id="swapInUsd">&nbsp;</span><span class="bal"><button class="pill" id="swapHalf" type="button">Half</button><button class="pill" id="swapMax" type="button">Max</button></span></div>
-        </div>
-        <div class="flip"><button id="swapFlip" type="button" aria-label="Swap the two tokens">
-          <svg viewBox="0 0 8 8" aria-hidden="true"><path fill="currentColor" d="M2 0h1v5h1v1H3v1H2V6H1V5h1zM5 1h1v1h1v1H6v5H5V3H4V2h1z"/></svg></button></div>
-        <div class="box">
-          <div class="row"><label for="swapOut">You receive</label><span class="sub bal num" id="swapOutBal"></span></div>
-          <div class="row">
-            <input class="amt" id="swapOut" readonly tabindex="-1" placeholder="0" aria-label="Amount you receive">
-            <button class="tok" id="swapOutBtn" type="button"></button>
-          </div>
-          <div class="sub"><span class="num" id="swapOutUsd">&nbsp;</span><span class="num" id="swapOutDiff"></span></div>
-        </div>
-        <div class="rate"><button type="button" id="rateBtn" title="Show the price the other way"></button><span class="impact num" id="impactLine"></span></div>
-        <details class="more" id="more"><summary>Details</summary><div class="facts" id="swapFacts"></div></details>
-        <button class="go" id="swapGo" type="button">Connect a wallet</button>
-        <p class="note" id="swapNote"></p>
-      </div>
-      <div class="trust">
-        <a id="trustVerify" href="#" target="_blank" rel="noopener"><i></i>Verified build on Solscan</a>
-        <a id="trustSource" href="#" target="_blank" rel="noopener"><i></i>Source and proofs</a>
-      </div>
-    </div>
-  </section>
-
-  <!-- ======================= pools ======================= -->
-  <section class="view" id="view-pools" hidden>
-    <div class="vhead">
-      <div><h2>Pools</h2><p>Every pool of the program, read from the chain. Liquidity providers earn the pool's whole fee: there is no platform cut.</p></div>
+  <!-- ======================= coins ======================= -->
+  <section class="view" id="view-home">
+    <div class="home-head">
+      <div><h1>Launch a coin. Half the protocol's fees burn LEAN.</h1>
+        <p>Every coin starts on a bonding curve and moves to its own pool when the curve fills. Half the protocol's fees buy LEAN and burn it; the other half goes to the treasury.</p></div>
       <div class="stats">
-        <div class="stat"><span class="tag">pools</span><b id="statPools">–</b></div>
-        <div class="stat"><span class="tag">liquidity</span><b id="statTvl">–</b></div>
-        <div class="stat"><span class="tag">platform fee</span><b>0%</b></div>
+        <div class="stat"><span class="tag">LEAN burnt</span><b id="hBurnt">–</b></div>
+        <div class="stat"><span class="tag">SOL to buybacks</span><b id="hSpent">–</b></div>
+        <div class="stat"><span class="tag">coins</span><b id="hCoins">–</b></div>
       </div>
     </div>
     <div class="toolbar">
-      <input class="search" id="poolSearch" type="search" placeholder="Search by token, symbol or address" aria-label="Search pools">
-      <div class="seg" role="group" aria-label="Which pools">
-        <button type="button" id="fAll" aria-pressed="true">All</button>
-        <button type="button" id="fMine" aria-pressed="false">My positions</button>
+      <input class="search" id="feedSearch" type="search" placeholder="Search by name, symbol or address" aria-label="Search coins">
+      <div class="seg" role="group" aria-label="Sort">
+        <button type="button" data-sort="new" aria-pressed="true">New</button>
+        <button type="button" data-sort="active" aria-pressed="false">Active</button>
+        <button type="button" data-sort="mcap" aria-pressed="false">Market cap</button>
+        <button type="button" data-sort="graduated" aria-pressed="false">Graduated</button>
       </div>
-      <a class="act primary" href="#create">+ New pool</a>
+      <a class="act primary" href="#/launch">+ Launch a coin</a>
     </div>
-    <div class="plist" id="poolList"><div class="empty-state">Loading pools…</div></div>
+    <div class="feed" id="feed"><div class="empty-state">Loading coins…</div></div>
   </section>
 
-  <!-- ======================= create ======================= -->
-  <section class="view" id="view-create" hidden>
-    <div class="create">
+  <!-- ======================= launch ======================= -->
+  <section class="view" id="view-launch" hidden>
+    <div class="launch">
       <div class="explain">
-        <h2>Open a pool</h2>
-        <p>Pick two tokens, then make the first deposit, which sets the price. Anyone can trade against it from then on, with no swap fee.</p>
+        <h2>Launch a coin</h2>
+        <p>One billion tokens, all minted at launch to the program: no one, you included, can mint more, freeze an account or change the name later.</p>
         <ul>
-          <li>Two transactions: the pool is opened, then funded. Both are signed in your wallet.</li>
-          <li>No swap fee: traders pay nothing to the pool or to us.</li>
-          <li>About 0.009 SOL of rent stays in the pool's accounts.</li>
-          <li>1,000 LP units of the first deposit stay locked in the pool, so it can never be emptied to a price of zero.</li>
-          <li>Tokens with transfer fees, transfer hooks, permanent delegates or pausing can't be pooled: their balance could drift from the pool's count.</li>
+          <li>800M are sold on a bonding curve. When it has raised <b id="lGrad">–</b> SOL it graduates: the other 200M and the SOL raised become a pool whose liquidity is locked for good.</li>
+          <li>Trades on the curve pay <b id="lFee">–</b>. You earn <b id="lCreator">–</b> of every trade of your coin, on the curve and in its pool.</li>
+          <li>The first <b id="lSnipe">–</b> slots after launch carry an extra fee that falls to zero, so bots buying in the first block pay for it.</li>
+          <li>You may buy up to <b id="lCap">–</b> of the supply in the launch itself, before anyone else can.</li>
+          <li>Two transactions: the accounts, then the launch. Both are signed in your wallet.</li>
         </ul>
       </div>
       <div class="card panel">
-        <h3>New pool</h3>
-        <div class="pairpick">
-          <button class="tok" id="openABtn" type="button"></button>
-          <button class="iconbtn" id="openFlip" type="button" aria-label="Swap the two tokens" style="color: var(--ink); border-color: var(--paper-3)">⇄</button>
-          <button class="tok" id="openBBtn" type="button"></button>
+        <h3>New coin</h3>
+        <label class="drop" id="drop"><span class="ph" id="dropImg">+</span><span><b>Image</b><small>PNG, JPEG, WebP or GIF, up to 1 MB</small></span><input type="file" id="lImage" accept="image/png,image/jpeg,image/webp,image/gif" hidden></label>
+        <div class="row2">
+          <div class="field"><label for="lName">Name</label><input id="lName" maxlength="32" autocomplete="off" placeholder="Moon Cat"></div>
+          <div class="field"><label for="lSymbol">Symbol</label><input id="lSymbol" maxlength="10" autocomplete="off" placeholder="MCAT"></div>
         </div>
-        <div class="facts" style="padding:0"><div><span>Swap fee</span><b class="good">0%</b></div></div>
-        <details class="more" style="margin:0"><summary>A pool with a fee</summary>
-          <p style="margin:8px 0 0;font-size:13px;color:var(--ink-2)">This page opens pools with no swap fee. The program itself takes any fee from 0% to 10%, set when a pool is opened and paid entirely to its liquidity providers. To open one, call OpenPool with the fee in hundredths of a percent: see <a id="feeDocs" href="#" target="_blank" rel="noopener" style="color:var(--accent)">opening a pool with a fee</a>.</p>
+        <div class="field"><label for="lDesc">Description</label><textarea id="lDesc" maxlength="500" placeholder="What is it?"></textarea></div>
+        <details class="more" style="margin:0"><summary>Links (optional)</summary>
+          <div style="display:grid;gap:10px;margin-top:10px">
+            <div class="field"><label for="lWeb">Website</label><input id="lWeb" placeholder="https://"></div>
+            <div class="field"><label for="lTw">X / Twitter</label><input id="lTw" placeholder="https://x.com/…"></div>
+            <div class="field"><label for="lTg">Telegram</label><input id="lTg" placeholder="https://t.me/…"></div>
+          </div>
         </details>
-        <div hidden id="openTiers"><button type="button" data-fee="0" aria-pressed="true"></button></div>
-        <div class="checks" id="openChecks" style="display:grid;gap:8px"></div>
-        <div class="box"><div class="row"><label for="openAmtA">First deposit, <span id="openALab">A</span></label><span class="sub bal num">Balance <span id="openABal">–</span><button class="pill" id="openAMax" type="button">Max</button></span></div>
-          <div class="row"><input class="amt" id="openAmtA" inputmode="decimal" autocomplete="off" placeholder="0"></div><div class="sub"><span class="num" id="openAUsd">&nbsp;</span></div></div>
-        <div class="box"><div class="row"><label for="openAmtB">First deposit, <span id="openBLab">B</span></label><span class="sub bal num">Balance <span id="openBBal">–</span><button class="pill" id="openBMax" type="button">Max</button></span></div>
-          <div class="row"><input class="amt" id="openAmtB" inputmode="decimal" autocomplete="off" placeholder="0"></div><div class="sub"><span class="num" id="openBUsd">&nbsp;</span></div></div>
-        <div class="pricebox" id="openPrice" hidden></div>
-        <div class="facts" id="openFacts"></div>
-        <ol class="steps" id="openSteps"><li data-s="1">Open the pool</li><li data-s="2">Make the first deposit</li></ol>
-        <button class="go" id="openGo" type="button" style="margin-top:0">Connect a wallet</button>
+        <div class="box"><div class="row"><label for="lDev">Your buy at launch (optional)</label><span class="sub bal num">Balance <span id="lBal">–</span> SOL</span></div>
+          <div class="row"><input class="amt" id="lDev" inputmode="decimal" autocomplete="off" placeholder="0"><span class="tok" style="cursor:default">SOL</span></div>
+          <div class="sub"><span class="num" id="lDevOut">&nbsp;</span><button class="pill" id="lDevMax" type="button">Max</button></div></div>
+        <div class="checks" id="lChecks" style="display:grid;gap:8px"></div>
+        <ol class="steps" id="lSteps"><li data-s="1">Upload the image and metadata</li><li data-s="2">Create the coin's accounts</li><li data-s="3">Launch</li></ol>
+        <button class="go" id="lGo" type="button" style="margin-top:0">Connect a wallet</button>
       </div>
     </div>
+  </section>
+
+  <!-- ======================= a coin ======================= -->
+  <section class="view" id="view-token" hidden>
+    <a class="back" href="#/">← All coins</a>
+    <div class="tk-head" id="tkHead"></div>
+    <div class="tk-grid">
+      <div class="tk-main">
+        <div class="card chartcard">
+          <div class="chartbar">
+            <div class="px"><b id="tkPrice">–</b><span id="tkChange">&nbsp;</span></div>
+            <div class="seg small light" role="group" aria-label="Interval" id="tkIntervals">
+              <button type="button" data-i="15" aria-pressed="false">15s</button><button type="button" data-i="60" aria-pressed="true">1m</button><button type="button" data-i="300" aria-pressed="false">5m</button><button type="button" data-i="3600" aria-pressed="false">1h</button>
+            </div>
+          </div>
+          <div id="chartBox"></div>
+        </div>
+        <div class="tk-stats">
+          <div class="stat"><span class="tag">market cap</span><b id="tkMcap">–</b></div>
+          <div class="stat"><span class="tag">24h volume</span><b id="tkVol">–</b></div>
+          <div class="stat"><span class="tag">liquidity</span><b id="tkLiq">–</b></div>
+          <div class="stat"><span class="tag">trades</span><b id="tkTrades">–</b></div>
+        </div>
+        <div class="card panel bond" id="tkBond"></div>
+        <div class="claimrow card" id="tkClaim" hidden></div>
+        <div class="card panel"><h3>Trades</h3><div style="overflow-x:auto"><table class="trades"><thead><tr><th>When</th><th>Side</th><th class="r">SOL</th><th class="r">Tokens</th><th class="r">Price (SOL)</th><th>Who</th><th></th></tr></thead><tbody id="tkTradeRows"></tbody></table></div></div>
+      </div>
+      <div class="tk-side">
+        <div class="bs" role="group" aria-label="Buy or sell"><button type="button" class="b" id="sideBuy" aria-pressed="true">Buy</button><button type="button" class="s" id="sideSell" aria-pressed="false">Sell</button></div>
+        <div class="card swap">
+          <div class="swap-head"><span class="tag" id="tradeVenue">bonding curve</span>
+            <button class="slipchip" id="slipBtn" type="button" aria-label="Slippage settings"><span id="slipLabel">1% slippage</span></button></div>
+          <div class="box">
+            <div class="row"><label for="tradeIn" id="tradeInLab">You pay</label><span class="sub bal num" id="tradeBal"></span></div>
+            <div class="row"><input class="amt" id="tradeIn" inputmode="decimal" autocomplete="off" placeholder="0" aria-label="Amount"><span class="tok" id="tradeInTok" style="cursor:default">SOL</span></div>
+            <div class="sub"><span class="bal" id="tradePresets"></span><span class="bal"><button class="pill" id="tradeHalf" type="button">Half</button><button class="pill" id="tradeMax" type="button">Max</button></span></div>
+          </div>
+          <div class="facts" id="tradeFacts"></div>
+          <button class="go" id="tradeGo" type="button">Connect a wallet</button>
+          <p class="note" id="tradeNote"></p>
+        </div>
+        <div class="card liq" id="liqCard" hidden>
+          <h3>Liquidity</h3>
+          <div class="tabs2" role="tablist"><button type="button" role="tab" id="tabDep" aria-selected="true">Add</button><button type="button" role="tab" id="tabWd" aria-selected="false">Remove</button></div>
+          <div id="depPane" style="display:grid;gap:10px">
+            <div class="box"><div class="row"><label for="depSol">SOL</label><span class="sub bal num">Balance <span id="depSolBal">–</span></span></div><div class="row"><input class="amt" id="depSol" inputmode="decimal" autocomplete="off" placeholder="0"></div></div>
+            <div class="facts" id="depFacts"></div>
+            <button class="go" id="depGo" type="button" style="margin-top:0">Add liquidity</button>
+          </div>
+          <div id="wdPane" style="display:grid;gap:10px" hidden>
+            <div class="box"><div class="row"><label for="wdPct">Share of your position</label><span class="sub bal num">LP <span id="wdBal">–</span></span></div>
+              <div class="pcts"><button class="pill" type="button" data-p="25">25%</button><button class="pill" type="button" data-p="50">50%</button><button class="pill" type="button" data-p="75">75%</button><button class="pill" type="button" data-p="100">All</button></div></div>
+            <div class="facts" id="wdFacts"></div>
+            <button class="go" id="wdGo" type="button" style="margin-top:0">Remove liquidity</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= burn ======================= -->
+  <section class="view" id="view-burn" hidden>
+    <div class="vhead"><div><h2>Buyback and burn</h2><p>Half of the protocol's share of every fee goes to a vault that only the program can spend, and only on LEAN, which it burns in the same instruction. The other half goes to the treasury. The keeper calls the buyback; it can do nothing else with the vault.</p></div></div>
+    <div class="stats" style="margin-bottom:22px">
+      <div class="stat"><span class="tag">LEAN burnt</span><b id="bBurnt">–</b></div>
+      <div class="stat"><span class="tag">SOL spent on LEAN</span><b id="bSpent">–</b></div>
+      <div class="stat"><span class="tag">buybacks</span><b id="bCount">–</b></div>
+      <div class="stat"><span class="tag">waiting in the vault</span><b id="bVault">–</b></div>
+      <div class="stat"><span class="tag">to the treasury</span><b id="bTreasury">–</b></div>
+      <div class="stat"><span class="tag">paid to creators</span><b id="bCreators">–</b></div>
+    </div>
+    <div class="card panel"><h3>Latest buybacks</h3><div style="overflow-x:auto"><table class="trades"><thead><tr><th>When</th><th class="r">SOL spent</th><th class="r">LEAN burnt</th><th></th></tr></thead><tbody id="bRows"></tbody></table></div></div>
+  </section>
+
+  <!-- ======================= my launches ======================= -->
+  <section class="view" id="view-me" hidden>
+    <div class="vhead"><div><h2>My launches</h2><p>The coins your wallet launched, and the fees each owes you. Claiming sends them to your wallet as SOL.</p></div></div>
+    <div class="plist" id="meList"><div class="empty-state">Connect a wallet to see your launches.</div></div>
   </section>
 </main>
 
 <footer>
   <div class="wrap">
-    <span>Launchpad · open source (Apache-2.0) · forked from lean-amm, a constant-product market written in Lean 4</span>
-    <nav aria-label="More">
-      <a id="footProgram" href="#" target="_blank" rel="noopener">Program</a>
-      <a id="footSource" href="#" target="_blank" rel="noopener">GitHub</a>
-    </nav>
+    <span>Launchpad · open source (Apache-2.0) · a fork of lean-amm, a constant-product market written and proven in Lean 4</span>
+    <nav aria-label="More"><a id="footSource" href="#" target="_blank" rel="noopener">GitHub</a></nav>
   </div>
 </footer>
 
-<!-- dialogs -->
 <dialog id="walletDialog"><div class="menu">
   <div class="phead"><h3>Connect a wallet</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
   <div id="walletList"></div>
   <p class="sub" id="noWallet" hidden>No Solana wallet found in this browser. Install Phantom, Solflare or Backpack, then reload.</p>
-</div></dialog>
-
-<dialog id="tokenDialog"><div class="menu picker">
-  <div class="phead"><h3 id="pickTitle">Select a token</h3><button type="button" class="x" id="pickClose" aria-label="Close">✕</button></div>
-  <input id="pickSearch" placeholder="Search name, symbol or paste a mint address" autocomplete="off" spellcheck="false">
-  <div class="chips" id="pickPopular"></div>
-  <div class="plist2" id="pickList"></div>
-  <p class="pnote">Names and icons come from Jupiter, which marks the tokens it has verified. Anyone can name a token anything: the start of its mint address is shown so a look-alike can't pass for the real one.</p>
+  <div class="devw" id="devWallet" hidden>
+    <b>Local test wallet</b>
+    <p class="sub" style="margin:0">A key kept in this browser, for the local validator only. Airdrops give it test SOL.</p>
+    <button class="go" id="devUse" type="button" style="margin:0">Use the test wallet</button>
+  </div>
 </div></dialog>
 
 <dialog id="slipDialog"><div class="menu">
   <div class="phead"><h3>Slippage tolerance</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
-  <p class="sub">The swap is refused if the price moves against you by more than this before it lands.</p>
+  <p class="sub">The trade is refused if the price moves against you by more than this before it lands.</p>
   <div class="presets" id="slipPresets">
-    <button type="button" data-v="10">0.1%</button><button type="button" data-v="50">0.5%</button><button type="button" data-v="100">1%</button>
+    <button type="button" data-v="50">0.5%</button><button type="button" data-v="100">1%</button><button type="button" data-v="300">3%</button>
     <input id="slipCustom" inputmode="decimal" placeholder="Custom %" aria-label="Custom slippage, percent">
-  </div>
-  <p class="sub" id="slipWarn"></p>
-</div></dialog>
-
-<dialog id="reviewDialog"><div class="menu review">
-  <div class="phead"><h3>Review swap</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
-  <div class="big"><span class="lab" style="font-size:13px;color:var(--ink-3)">You pay</span><div class="row"><b id="rvIn"></b><span class="tk" id="rvInTok"></span></div></div>
-  <div class="arrow">↓</div>
-  <div class="big"><span class="lab" style="font-size:13px;color:var(--ink-3)">You receive, about</span><div class="row"><b id="rvOut"></b><span class="tk" id="rvOutTok"></span></div></div>
-  <div class="facts" id="rvFacts"></div>
-  <button class="go" id="rvGo" type="button" style="margin-top:4px">Confirm swap</button>
-</div></dialog>
-
-<dialog id="manageDialog"><div class="menu" style="width:480px">
-  <div class="phead"><h3 id="mgTitle">Pool</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
-  <div class="facts" id="mgFacts" style="padding:0"></div>
-  <div class="tabs2" role="tablist"><button type="button" role="tab" id="tabDep" aria-selected="true">Deposit</button><button type="button" role="tab" id="tabWd" aria-selected="false">Withdraw</button></div>
-  <div id="depPane" style="display:grid;gap:10px">
-    <div class="box"><div class="row"><label for="depA"><span id="depALab">A</span></label><span class="sub bal num">Balance <span id="depABal">–</span><button class="pill" id="depAMax" type="button">Max</button></span></div><div class="row"><input class="amt" id="depA" inputmode="decimal" autocomplete="off" placeholder="0"></div></div>
-    <div class="box"><div class="row"><label for="depB"><span id="depBLab">B</span></label><span class="sub bal num">Balance <span id="depBBal">–</span><button class="pill" id="depBMax" type="button">Max</button></span></div><div class="row"><input class="amt" id="depB" inputmode="decimal" autocomplete="off" placeholder="0"></div></div>
-    <div class="facts" id="depFacts"></div>
-    <button class="go" id="depGo" type="button" style="margin-top:0">Deposit</button>
-  </div>
-  <div id="wdPane" style="display:grid;gap:10px" hidden>
-    <div class="box"><div class="row"><label for="wdAmt">LP tokens</label><span class="sub bal num">You hold <span id="wdBal">–</span></span></div><div class="row"><input class="amt" id="wdAmt" inputmode="decimal" autocomplete="off" placeholder="0"></div>
-      <div class="pcts"><button class="pill" type="button" data-p="25">25%</button><button class="pill" type="button" data-p="50">50%</button><button class="pill" type="button" data-p="75">75%</button><button class="pill" type="button" data-p="100">Max</button></div></div>
-    <div class="facts" id="wdFacts"></div>
-    <button class="go" id="wdGo" type="button" style="margin-top:0">Withdraw</button>
   </div>
 </div></dialog>
 
 <dialog id="settingsDialog"><div class="menu">
   <div class="phead"><h3>Settings</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
   <label for="setPrio">Priority fee (micro-lamports per compute unit)</label><input id="setPrio" inputmode="numeric">
-  <label for="setRpc">RPC endpoint (leave empty for this site's)</label><input id="setRpc" placeholder="https://…">
+  <div class="devw" id="devTools" hidden>
+    <b>Test wallet</b><code id="devAddr"></code>
+    <button class="go" id="devAirdrop" type="button" style="margin:0">Airdrop 10 test SOL</button>
+    <button class="go danger" id="devForget" type="button" style="margin:0">Forget this test key</button>
+  </div>
   <button class="go" id="setSave" type="button" style="margin-top:4px">Save</button>
 </div></dialog>
 

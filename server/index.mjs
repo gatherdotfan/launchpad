@@ -1,110 +1,92 @@
-// The launchpad's backend (forked from lean-amm's server/): what the site asks a server for, so that a visitor's browser does as little
-// as possible and never holds an RPC key.
+// The launchpad's backend: what the site asks a server for, so that a visitor's browser never holds an RPC
+// key and need not read the chain's history itself. It holds no key of its own.
 //
-//   POST /rpc            a JSON-RPC relay to the RPC node named by HELIUS_RPC_URL (else mainnet's public
-//                        RPC), passing on only what the page needs: listing this program's pools, reading
-//                        accounts, sending a transaction that calls this program and following it
-//   GET  /pools          every pool of the program, with its tokens (names, icons, decimals, USD prices,
-//                        whether Jupiter verifies them), reserves and depth, refreshed every 10 s
-//   GET  /tokens?q=...   Jupiter's token search, cached for a minute
-//   GET  /volume?start=&end=  swap volume and fees between two unix times, by input mint (raw units),
-//                        from every pool's transactions, indexed as they happen
-//   POST /metadata       a launch's name, symbol, description, image (a data URL) and links (website,
-//                        twitter, telegram): pinned to IPFS through Pinata (PINATA_JWT), else kept on the
-//                        service's volume; answered with the metadata URI its token points at
-//   GET  /m/<id>.json    that metadata (the standard token metadata JSON), and /m/<id>.<ext> its image
-//   GET  /chart?pool=&interval=  a pool's price (B per A) as candles; GET /trades?pool=  its latest trades
-//   GET  /health         ok
+//   POST /api/rpc              a JSON-RPC relay to RPC_URL, passing on only what the page needs (and only
+//                              transactions that call this program)
+//   GET  /api/pools            every pool: its state, its token's name, symbol and image, price, market cap,
+//                              progress to graduation, 24 h volume and trade count, refreshed every few seconds
+//   GET  /api/pool/<address>   one of them
+//   GET  /api/trades?pool=     its latest trades;  GET /api/chart?pool=&interval=  its price as candles
+//   GET  /api/stats            the protocol's totals (SOL spent on LEAN, LEAN burnt, treasury, launches,
+//                              graduations) and the latest buybacks
+//   GET  /api/creator/<wallet> a creator's launches and the fees each owes them
+//   POST /api/metadata         a launch's name, symbol, description, image and links: pinned to IPFS through
+//                              Pinata (PINATA_JWT), else kept in DATA_DIR and served at /m/<id>.json|<ext>
+//   GET  /config.js            the site's settings (program, cluster); and the site itself (web/), built
+//   GET  /health
 //
-// No dependencies: Node 20's http and fetch.
+// The trades come from the program's own events (sol_log_64 lines) in each of its transactions, indexed as
+// they land. LOCAL=1 reads the program and RPC from local/.state/local.json (local/start.sh).
 
 import http from "node:http";
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import { dirname, join, extname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Connection, PublicKey } from "@solana/web3.js";
+import * as lp from "@launchpad/sdk";
 
-const PORT = Number(process.env.PORT || 8080);
-const UPSTREAM = process.env.HELIUS_RPC_URL || process.env.RPC_URL || "https://api.mainnet-beta.solana.com";
-// The program this backend serves. No default: it must be set, so the backend never serves another program's pools.
-const PROGRAM = process.env.PROGRAM_ID || (() => { console.error("PROGRAM_ID is not set: the program's address"); process.exit(1); })();
-// Sites allowed to call this backend from a browser (comma-separated); localhost is always allowed for development.
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const LOCAL = process.env.LOCAL === "1" || (!process.env.PROGRAM_ID && existsSync(join(ROOT, "local/.state/local.json")));
+const local = LOCAL ? JSON.parse(readFileSync(join(ROOT, "local/.state/local.json"), "utf8")) : {};
+const PORT = Number(process.env.PORT || (LOCAL ? 8787 : 8080));
+const UPSTREAM = process.env.RPC_URL || process.env.HELIUS_RPC_URL || local.rpc || "https://api.mainnet-beta.solana.com";
+const PROGRAM = process.env.PROGRAM_ID || local.program || (() => { console.error("PROGRAM_ID is not set: the program's address"); process.exit(1); })();
+const CLUSTER = process.env.CLUSTER || (LOCAL ? "localnet" : "mainnet-beta");
 const ORIGINS = (process.env.ALLOWED_ORIGINS || "").split(",").filter(Boolean);
-const JUP = "https://lite-api.jup.ag";
-const SOL = "So11111111111111111111111111111111111111112";
-const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-const TRUSTED = {
-  [SOL]: "SOL", EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: "USDC", Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: "USDT",
-  B2HU7PEkoKmhkMhfZa5tFN3YJdwLeLq6Fg85saoo111: "LEAN", JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN: "JUP",
-  DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263: "BONK", J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn: "JitoSOL",
-  mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So: "mSOL", "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo": "PYUSD",
-};
-
-// ------------------------------------------------------------------ base58 and the program's key
-
-const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const decode58 = (s) => Buffer.from([...s].reduce((n, c) => n * 58n + BigInt(B58.indexOf(c)), 0n).toString(16).padStart(64, "0"), "hex");
-function encode58(b) {
-  let n = BigInt("0x" + (Buffer.from(b).toString("hex") || "0")), s = "";
-  while (n > 0n) { s = B58[Number(n % 58n)] + s; n /= 58n; }
-  for (const x of b) { if (x !== 0) break; s = "1" + s; }
-  return s;
-}
-const PROGRAM_KEY = decode58(PROGRAM);
+const DATA = process.env.DATA_DIR || (LOCAL ? join(ROOT, "local/.state/data") : "/data");
+const SITE = process.env.WEB_DIR || join(ROOT, "web");
+const program = new PublicKey(PROGRAM);
+const connection = new Connection(UPSTREAM, "confirmed");
+mkdirSync(join(DATA, "m"), { recursive: true });
 
 // ------------------------------------------------------------------ the RPC relay
 
 const ALLOWED = new Set([
   "getProgramAccounts", "getMultipleAccounts", "getAccountInfo", "getBalance", "getLatestBlockhash",
   "getMinimumBalanceForRentExemption", "getBlockHeight", "getSignatureStatuses", "sendTransaction",
-  "getTokenAccountBalance", "getSlot", "getTokenAccountsByOwner", "getEpochInfo",
+  "getTokenAccountBalance", "getSlot", "getTokenAccountsByOwner", "getEpochInfo", "getTokenSupply",
+  ...(CLUSTER === "localnet" ? ["requestAirdrop"] : []),
 ]);
-
-/** Is this transaction (base64, legacy or v0) one the page builds? Every instruction's program must be one
- * the page calls (or a wallet's memo or Lighthouse check), and one of them this program. A program called is
- * always among a message's own keys, never a lookup table's. */
+const PROGRAM_KEY = program.toBuffer();
 const PAGE_PROGRAMS = [
-  "11111111111111111111111111111111", "ComputeBudget111111111111111111111111111111", TOKEN, TOKEN_2022,
-  "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+  "11111111111111111111111111111111", "ComputeBudget111111111111111111111111111111", lp.TOKEN.toBase58(), lp.TOKEN_2022.toBase58(),
+  lp.ATA.toBase58(), "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
   "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95",
-].map(decode58);
+].map((k) => new PublicKey(k).toBuffer());
+
+/** Is this transaction (base64, legacy or v0) one the page builds? Every instruction's program is one the page
+ * calls (or a wallet's memo or Lighthouse check); with `ours`, one of them this program. A launch's first
+ * transaction (its accounts) calls only the system and token programs. */
 function pageTransaction(base64) {
   if (typeof base64 !== "string" || base64.length > 1700) return false;
   const b = Buffer.from(base64, "base64");
   let o = 0;
   const len = () => { let n = 0, s = 0, x; do { x = b[o++]; n |= (x & 0x7f) << s; s += 7; } while (x & 0x80 && s < 21); return n; };
-  const skip = (size) => { const n = len(); o += size * n; return n; }; // (not o += …: that reads o before len moves it)
-  skip(64); // signatures
-  if (b[o] & 0x80) o++; // a versioned message's prefix
+  const skip = (size) => { const n = len(); o += size * n; return n; };
+  skip(64);
+  if (b[o] & 0x80) o++;
   o += 3;
   const keys = len(), at = o;
-  o += 32 * keys + 32; // the keys, the blockhash
+  o += 32 * keys + 32;
   if (o > b.length) return false;
   const key = (j) => b.subarray(at + 32 * j, at + 32 * j + 32);
-  let ours = false;
   const n = len();
   for (let i = 0; i < n; i++) {
     if (o >= b.length) return false;
     const k = b[o++];
     if (k >= keys) return false;
     const p = key(k);
-    if (p.equals(PROGRAM_KEY)) ours = true;
-    else if (!PAGE_PROGRAMS.some((q) => q.equals(p))) return false;
-    skip(1); skip(1); // its accounts, its data
+    if (!p.equals(PROGRAM_KEY) && !PAGE_PROGRAMS.some((q) => q.equals(p))) return false;
+    skip(1); skip(1);
   }
-  return ours && o <= b.length;
+  return n > 0 && o <= b.length;
 }
 
-/** The client's address: X-Real-IP, which Railway's edge sets to it (X-Forwarded-For ends with the edge's own
- * address, and a client's own value there is dropped, but X-Real-IP says it alone); an IPv6 address by its
- * /64, which one subscriber holds whole. */
 function clientIp(req) {
   const ip = String(req.headers["x-real-ip"] || req.socket.remoteAddress || "").trim().replace(/^::ffff:/, "");
   return ip.includes(":") ? ip.split(":").slice(0, 4).join(":") + "::/64" : ip;
 }
-
-/** Requests in the last minute, by address: at most 300, of which 12 transactions. When the table is full,
- * the entries whose minute is over go first, then the oldest: never everyone's at once. */
 const recent = new Map();
 function tooMany(ip, sending) {
   const now = Date.now();
@@ -117,10 +99,8 @@ function tooMany(ip, sending) {
   }
   r.all++;
   if (sending) r.sent++;
-  return r.all > 300 || r.sent > 12;
+  return CLUSTER !== "localnet" && (r.all > 300 || r.sent > 12);
 }
-
-/** Asks the RPC node; with `cap`, an answer longer than that many bytes is dropped as it comes (status 413). */
 const MAX_ANSWER = 4 << 20;
 async function upstream(method, params, id = 1, cap = 0) {
   const r = await fetch(UPSTREAM, {
@@ -137,8 +117,7 @@ async function upstream(method, params, id = 1, cap = 0) {
   }
   return { status: r.status, body: Buffer.concat(parts) };
 }
-
-async function rpc(req, body, ip) {
+async function rpc(body, ip) {
   const fail = (id, message, code = -32601) => ({ status: 200, json: { jsonrpc: "2.0", id: id ?? null, error: { code, message } } });
   if (!body || Array.isArray(body) || typeof body.method !== "string") return fail(null, "one JSON-RPC request at a time");
   const { method, params = [], id } = body;
@@ -148,6 +127,7 @@ async function rpc(req, body, ip) {
     if (!(params[1]?.encoding === "base64" && pageTransaction(params[0]))) return fail(id, "only the page's own transactions are sent from here");
     params[1] = { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed", maxRetries: Math.min(5, Number(params[1].maxRetries) || 0) };
   }
+  if (method === "requestAirdrop" && !(Number(params[1]) <= 100e9)) return fail(id, "at most 100 SOL at a time");
   if (method === "getProgramAccounts" && params[0] !== PROGRAM) return fail(id, "only this program's accounts are listed here");
   if (method === "getMultipleAccounts" && !(Array.isArray(params[0]) && params[0].length <= 100)) return fail(id, "at most 100 accounts at a time");
   if (method === "getSignatureStatuses" && !(Array.isArray(params[0]) && params[0].length <= 50)) return fail(id, "at most 50 signatures at a time");
@@ -160,276 +140,175 @@ async function rpc(req, body, ip) {
   }
 }
 
-// ------------------------------------------------------------------ tokens (Jupiter), cached
+// ------------------------------------------------------------------ pools and their tokens
 
-const tokenCache = new Map(); // mint → { info, at }, at most 20,000 (the oldest go first)
-const remember = (m, entry) => {
-  tokenCache.delete(m);
-  tokenCache.set(m, entry);
-  if (tokenCache.size > 20000) tokenCache.delete(tokenCache.keys().next().value);
-};
-/** A base58 string that is 32 bytes: a key. */
-const isKey = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s) && encode58(decode58(s)) === s && decode58(s).length === 32;
-const searchCache = new Map(); // query → { list, at }
+const POLL = LOCAL ? 2000 : 8000;
+let pools = new Map(); // address → parsed pool
+let config = null;
+const tokenMeta = new Map(); // mint → { name, symbol, uri, image, description, links } (a launch's metadata never changes)
+let poolsAt = 0;
 
-async function jup(path) {
-  const r = await fetch(JUP + path, { signal: AbortSignal.timeout(8000) });
-  if (!r.ok) throw new Error(`jupiter ${r.status}`);
-  return r.json();
+/** The JSON a launch's URI points at, when it is ours (DATA_DIR) or on IPFS: never an arbitrary address, so
+ * a launch cannot make this server fetch what it likes. */
+async function uriJson(uri) {
+  const ours = /\/m\/([0-9a-f]{16})\.json$/.exec(uri);
+  if (ours && existsSync(join(DATA, "m", ours[1] + ".json"))) return JSON.parse(readFileSync(join(DATA, "m", ours[1] + ".json"), "utf8"));
+  const ipfs = /^(?:ipfs:\/\/|https:\/\/(?:gateway\.pinata\.cloud|ipfs\.io)\/ipfs\/)([A-Za-z0-9]{46,64})$/.exec(uri);
+  if (!ipfs) return null;
+  const r = await fetch(`https://gateway.pinata.cloud/ipfs/${ipfs[1]}`, { signal: AbortSignal.timeout(8000) });
+  if (!r.ok) return null;
+  const t = await r.text();
+  return t.length < 20000 ? JSON.parse(t) : null;
 }
-const fromJupiter = (t) => ({
-  mint: t.id, symbol: TRUSTED[t.id] || t.symbol || "", name: t.name || "", icon: t.icon || "", decimals: t.decimals,
-  verified: !!t.isVerified || !!TRUSTED[t.id], trusted: !!TRUSTED[t.id], tokenProgram: t.tokenProgram || TOKEN,
-  freezable: !!t.freezeAuthority, usd: typeof t.usdPrice === "number" ? t.usdPrice : null, liquidity: t.liquidity || 0,
-  organic: t.organicScoreLabel || "",
-});
+const safeLink = (v) => (typeof v === "string" && /^https:\/\/[^\s"<>]{1,200}$/.test(v) ? v : "");
+const safeImage = (v) => (typeof v === "string" && /^(https:\/\/[^\s"<>]{1,300}|http:\/\/(localhost|127\.0\.0\.1):\d+\/m\/[0-9a-f]{16}\.(png|jpg|webp|gif))$/.test(v) ? v : "");
 
-/** What Jupiter knows of these mints, at most a minute old (unlisted ones: null, asked again after 10 min). */
-async function tokenInfo(mints) {
-  const now = Date.now();
-  const want = [...new Set(mints)].filter((m) => { const c = tokenCache.get(m); return !c || now - c.at > (c.info ? 60000 : 600000); });
-  for (let i = 0; i < want.length; i += 100) {
-    const part = want.slice(i, i + 100);
+async function metaOf(mint) {
+  const k = mint.toBase58();
+  if (tokenMeta.has(k)) return tokenMeta.get(k);
+  const acc = await connection.getAccountInfo(mint);
+  const m = acc && lp.mintMetadata(acc.data);
+  const out = { name: m?.name || "", symbol: m?.symbol || "", uri: m?.uri || "", image: "", description: "", links: {} };
+  if (k === local.leanMint) Object.assign(out, { name: out.name || "LEAN (local stand-in)", symbol: out.symbol || "LEAN" });
+  if (m?.uri) {
     try {
-      const found = await jup(`/tokens/v2/search?query=${part.join(",")}`);
-      for (const t of found) if (part.includes(t.id)) remember(t.id, { info: fromJupiter(t), at: now });
-      for (const m of part) if (!found.some((t) => t.id === m)) remember(m, { info: tokenCache.get(m)?.info || null, at: now });
-    } catch { /* stale names are better than none */ }
+      const j = await uriJson(m.uri);
+      if (j) Object.assign(out, { image: safeImage(j.image), description: String(j.description || "").slice(0, 500),
+        links: { website: safeLink(j.website || j.external_url), twitter: safeLink(j.twitter), telegram: safeLink(j.telegram) } });
+    } catch {}
   }
-  return Object.fromEntries(mints.map((m) => [m, tokenCache.get(m)?.info || null]));
+  if (m || k === local.leanMint) tokenMeta.set(k, out);
+  return out;
 }
 
-async function search(q) {
-  q = String(q || "").trim().slice(0, 100);
-  if (!q) return [];
-  const c = searchCache.get(q);
-  if (c && Date.now() - c.at < 60000) return c.list;
-  const list = (await jup(`/tokens/v2/search?query=${encodeURIComponent(q)}`)).map(fromJupiter)
-    .sort((a, b) => Number(b.trusted) - Number(a.trusted) || Number(b.verified) - Number(a.verified) || b.liquidity - a.liquidity)
-    .slice(0, 50);
-  for (const t of list) remember(t.mint, { info: t, at: Date.now() });
-  if (searchCache.size > 2000) searchCache.clear();
-  searchCache.set(q, { list, at: Date.now() });
-  return list;
+async function refreshPools() {
+  const list = await lp.fetchPools(connection, program);
+  const next = new Map();
+  for (const p of list) next.set(p.address.toBase58(), p);
+  pools = next;
+  config = await lp.fetchConfig(connection, program);
+  await Promise.all(list.map((p) => metaOf(p.mintA).catch(() => null)));
+  poolsAt = Date.now();
 }
 
-// ------------------------------------------------------------------ the pools, cached
-
-const POOL_SIZE = 256;
-let pools = { at: 0, body: null, refreshing: null };
-
-/** Is the pool's recorded authority the address derived from "auth", the pool and its bump (the program's
- * own: it signed a zero-byte allocation for it on opening, so that address is off the curve)? Only then does
- * the program alone control the vaults; a pool opened otherwise, before the check on chain, is not listed. */
-function ownAuthority(p) {
-  const pda = createHash("sha256").update("auth").update(decode58(p.address)).update(Buffer.from([p.bump]))
-    .update(PROGRAM_KEY).update("ProgramDerivedAddress").digest();
-  return pda.equals(decode58(p.auth));
-}
-
-function parsePool(address, b) {
-  if (b.length !== POOL_SIZE || b.subarray(0, 8).toString() !== "LEANAMM1") return null;
-  const key = (o) => encode58(b.subarray(o, o + 32));
+const str = (v) => (typeof v === "bigint" ? v.toString() : v instanceof PublicKey ? v.toBase58() : v);
+const plain = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, str(v)]));
+function poolView(p) {
+  const k = p.address.toBase58();
+  const meta = tokenMeta.get(p.mintA.toBase58()) || { name: "", symbol: "", image: "", description: "", links: {} };
+  const ts = trades.filter((t) => t.pool === k);
+  const day = Date.now() / 1000 - 86400;
+  const last = ts.length ? ts[ts.length - 1] : null;
+  const dayTs = ts.filter((t) => t.t >= day);
+  const firstDay = dayTs[0];
   return {
-    address, fee: b.readUInt16LE(12), decA: b[9], decB: b[10], mintA: key(16), mintB: key(48), vaultA: key(80), vaultB: key(112),
-    lpMint: key(144), auth: key(176), resA: b.readBigUInt64LE(208).toString(), resB: b.readBigUInt64LE(216).toString(),
-    shares: b.readBigUInt64LE(224).toString(), bump: b[8],
-    virtA: b.readBigUInt64LE(232).toString(), virtB: b.readBigUInt64LE(240).toString(),
+    ...plain(p), meta, priceSol: lp.priceSol(p), mcapSol: lp.mcapSol(p), progress: lp.progress(p),
+    created: created.get(k) || null, trades: ts.length, lastTrade: last?.t || null,
+    volume24h: dayTs.reduce((s, t) => s + t.sol, 0) / 1e9,
+    change24h: firstDay && firstDay.price ? lp.priceSol(p) / firstDay.price - 1 : null,
+    graduatedAt: graduated.get(k) || null,
   };
 }
 
+// ------------------------------------------------------------------ the indexer (the program's events)
 
-/** When a pool was opened: its oldest transaction's time (kept, it never changes). */
-const opened = new Map();
-async function openedAt(pool) {
-  if (opened.has(pool)) return opened.get(pool);
-  let before, t = null;
-  try {
-    for (let page = 0; page < 20; page++) {
-      const j = JSON.parse((await upstream("getSignaturesForAddress", [pool, { limit: 1000, ...(before ? { before } : {}) }])).body.toString());
-      const sigs = j.result || [];
-      if (!sigs.length) break;
-      t = sigs[sigs.length - 1].blockTime ?? t;
-      if (sigs.length < 1000) break;
-      before = sigs[sigs.length - 1].signature;
+const INDEX = join(DATA, "index.json");
+let trades = [], buybacks = [], created = new Map(), graduated = new Map(), claims = [];
+const GENESIS = await connection.getGenesisHash(); // a reset ledger (same program address) starts a new index
+let lastSlot = 0; // the newest slot indexed
+let seen = new Set(); // the latest signatures indexed (a page may hold some already seen)
+try {
+  const j = JSON.parse(readFileSync(INDEX, "utf8"));
+  if (j.program === PROGRAM && j.genesis === GENESIS) {
+    ({ trades, buybacks, claims = [], lastSlot = 0 } = j); created = new Map(j.created); graduated = new Map(j.graduated); seen = new Set(j.seen || []);
+  }
+} catch {}
+let dirty = false;
+function save() {
+  if (!dirty) return;
+  writeFileSync(INDEX + ".tmp", JSON.stringify({ program: PROGRAM, genesis: GENESIS, lastSlot, seen: [...seen].slice(-5000), trades, buybacks, claims, created: [...created], graduated: [...graduated] }));
+  renameSync(INDEX + ".tmp", INDEX);
+  dirty = false;
+}
+setInterval(save, 15000).unref();
+
+async function indexOnce() {
+  // the program's signatures, newest first, back to the last slot indexed (by slot and signature: an RPC
+  // node may not find a signature given as `until`)
+  const fresh = [];
+  let before;
+  for (let done = false; !done;) {
+    const page = await connection.getSignaturesForAddress(program, { before, limit: 1000 }, "confirmed");
+    for (const s of page) {
+      if (s.slot < lastSlot || seen.has(s.signature)) { done = true; break; }
+      fresh.push(s);
     }
-  } catch {}
-  if (t) opened.set(pool, t);
-  return t;
-}
-async function loadPools() {
-  const r = await upstream("getProgramAccounts", [PROGRAM, { encoding: "base64", filters: [{ dataSize: POOL_SIZE }, { memcmp: { offset: 0, bytes: "DkvLjahoKdr" } }] }]);
-  const j = JSON.parse(r.body.toString());
-  if (j.error) throw new Error(j.error.message);
-  const list = j.result.map((a) => parsePool(a.pubkey, Buffer.from(a.account.data[0], "base64"))).filter((p) => p && ownAuthority(p));
-  const mints = [...new Set(list.flatMap((p) => [p.mintA, p.mintB]))];
-  // each mint's token program, from the chain
-  const owners = {};
-  for (let i = 0; i < mints.length; i += 100) {
-    const part = mints.slice(i, i + 100);
-    const m = JSON.parse((await upstream("getMultipleAccounts", [part, { encoding: "base64", dataSlice: { offset: 0, length: 0 } }])).body.toString());
-    (m.result?.value || []).forEach((acc, k) => { owners[part[k]] = acc?.owner || TOKEN; });
+    if (page.length < 1000) break;
+    before = page[page.length - 1].signature;
   }
-  const info = await tokenInfo([...mints, SOL]);
-  const usd = (mint, units, dec) => { const t = info[mint]; return t?.verified && t.usd ? (Number(units) / 10 ** dec) * t.usd : 0; };
-  const now = Math.floor(Date.now() / 1000);
-  const out = [];
-  for (const p0 of list) {
-    const p = { ...p0, progA: owners[p0.mintA] || TOKEN, progB: owners[p0.mintB] || TOKEN, tvl: usd(p0.mintA, p0.resA, p0.decA) + usd(p0.mintB, p0.resB, p0.decB) };
-    if (BigInt(p.virtB) > 0n) {
-      // a launch: market cap (the curve's price times the supply it began with: (real + virtual)² / virtual
-      // in B), progress to bonded (7 × the first price: (√7 − 1) × virtual of real B in), when it opened
-      const eb = Number(p.resB) + Number(p.virtB), bUsd = info[p.mintB]?.usd;
-      p.mcap = bUsd ? (eb * eb / Number(p.virtB) / 10 ** p.decB) * bUsd : null;
-      p.progress = Number(p.resB) / ((Math.sqrt(7) - 1) * Number(p.virtB));
-      p.created = await openedAt(p.address);
-      const trades = [...swaps.values()].flat().filter((x) => x.pool === p.address);
-      p.trades = trades.length;
-      p.trades24h = trades.filter((x) => x.t >= now - 86400).length;
-      p.lastTrade = trades.reduce((m, x) => Math.max(m, x.t || 0), 0) || null;
-    }
-    out.push(p);
-  }
-  out.sort((a, b) => b.tvl - a.tvl);
-  const tokens = Object.fromEntries(mints.map((m) => [m, info[m]]));
-  return JSON.stringify({ program: PROGRAM, updated: Date.now(), pools: out, tokens });
-}
-
-async function poolsBody() {
-  if (pools.body && Date.now() - pools.at < 10000) return pools.body;
-  if (!pools.refreshing) {
-    pools.refreshing = loadPools().then((body) => { pools = { at: Date.now(), body, refreshing: null }; return body; })
-      .catch((e) => { pools.refreshing = null; if (pools.body) return pools.body; throw e; });
-  }
-  // a stale answer at once if there is one; the refresh lands for the next visitor
-  return pools.body && Date.now() - pools.at < 120000 ? pools.body : pools.refreshing;
-}
-
-// ------------------------------------------------------------------ swaps, indexed (volume and fees)
-//
-// Every pool's transactions, followed from the newest back to the ones already seen, each Swap of the
-// program (top level or called by another program) noted at its input amount: { t, pool, mint, amount,
-// fee }. Kept in memory and rebuilt from the chain on a restart (the program is young; this is small).
-
-const CONCURRENCY = Number(process.env.INDEX_CONCURRENCY || (UPSTREAM.includes("helius") ? 16 : 3));
-const swaps = new Map(); // signature → [{ t, pool, mint, amount, fee }]
-const newest = new Map(); // pool → newest signature seen
-let indexedAt = 0, indexing = null;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function call(method, params) {
-  for (let i = 0; ; i++) {
-    const r = await upstream(method, params).catch(() => ({ status: 599 }));
-    if (r.status === 200) {
-      const j = JSON.parse(r.body.toString());
-      if (!j.error) return j.result;
-      if (i >= 6 || !/429|Too many|rate/i.test(j.error.message)) throw new Error(j.error.message);
-    } else if (i >= 6) throw new Error(`rpc ${r.status}`);
-    await sleep(500 * 2 ** i);
-  }
-}
-
-/** The swaps of the program in a transaction: when, which pool, the mint and amount in, and, read from the
- * vaults' balances after it, the amount out, the trader, and the pool's two reserves right after. */
-function swapsOf(tx, fees, sig = "") {
-  const m = tx.transaction.message;
-  const keys = [...m.accountKeys, ...(tx.meta?.loadedAddresses?.writable ?? []), ...(tx.meta?.loadedAddresses?.readonly ?? [])];
-  const ixs = [...m.instructions, ...(tx.meta?.innerInstructions ?? []).flatMap((i) => i.instructions)];
-  const bal = (list, k) => { const e = (list || []).find((b) => keys[b.accountIndex] === k); return e ? BigInt(e.uiTokenAmount.amount) : null; };
-  const out = [];
-  for (const ix of ixs) {
-    if (keys[ix.programIdIndex] !== PROGRAM) continue;
-    const data = Buffer.from(decode58Any(ix.data));
-    if (data.length < 18 || data[0] !== 2) continue;
-    const pool = keys[ix.accounts[1]], f = fees.get(pool) || {};
-    const vaultIn = keys[ix.accounts[5]], vaultOut = keys[ix.accounts[6]];
-    const preOut = bal(tx.meta?.preTokenBalances, vaultOut), postOut = bal(tx.meta?.postTokenBalances, vaultOut), postIn = bal(tx.meta?.postTokenBalances, vaultIn);
-    const mint = keys[ix.accounts[3]], aIn = mint === f.mintA;
-    out.push({
-      t: tx.blockTime, sig, pool, mint, amount: data.readBigUInt64LE(2), fee: f.fee ?? 0, user: keys[ix.accounts[0]],
-      out: preOut != null && postOut != null ? preOut - postOut : null,
-      resA: aIn ? postIn : postOut, resB: aIn ? postOut : postIn,
+  if (!fresh.length) return;
+  const sigs = fresh.reverse();
+  for (let i = 0; i < sigs.length; i += 20) {
+    const batch = sigs.slice(i, i + 20);
+    const txs = await Promise.all(batch.map((s) => s.err ? null :
+      connection.getTransaction(s.signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }).catch(() => undefined)));
+    txs.forEach((tx, j) => {
+      if (tx === undefined) return; // not readable yet: the next round tries it again
+      if (tx) record(batch[j].signature, tx);
+      seen.add(batch[j].signature);
+      if (batch[j].slot > lastSlot) lastSlot = batch[j].slot;
     });
   }
-  return out;
+  if (seen.size > 10000) seen = new Set([...seen].slice(-5000));
+  dirty = true;
 }
-function decode58Any(s) {
-  let n = 0n;
-  for (const c of s) n = n * 58n + BigInt(B58.indexOf(c));
-  let hex = n.toString(16); if (hex.length % 2) hex = "0" + hex;
-  const body = n === 0n ? Buffer.alloc(0) : Buffer.from(hex, "hex");
-  let zeros = 0; for (const c of s) { if (c !== "1") break; zeros++; }
-  return Buffer.concat([Buffer.alloc(zeros), body]);
-}
-
-async function indexSwaps() {
-  const r = await call("getProgramAccounts", [PROGRAM, { encoding: "base64", dataSlice: { offset: 12, length: 36 }, filters: [{ dataSize: POOL_SIZE }, { memcmp: { offset: 0, bytes: "DkvLjahoKdr" } }] }]);
-  // each pool's fee and mint A (bytes 12..14 and 16..48)
-  const fees = new Map(r.map((a) => { const b = Buffer.from(a.account.data[0], "base64"); return [a.pubkey, { fee: b.readUInt16LE(0), mintA: encode58(b.subarray(4, 36)) }]; }));
-  for (const pool of fees.keys()) {
-    const stop = newest.get(pool);
-    let before, first = null;
-    for (let page = 0; page < 500; page++) {
-      const sigs = await call("getSignaturesForAddress", [pool, { limit: 1000, ...(before ? { before } : {}), ...(stop ? { until: stop } : {}) }]);
-      if (!sigs.length) break;
-      first = first || sigs[0].signature;
-      const todo = sigs.filter((s) => !s.err && !swaps.has(s.signature));
-      for (let i = 0; i < todo.length; i += CONCURRENCY) {
-        await Promise.all(todo.slice(i, i + CONCURRENCY).map(async (s) => {
-          const tx = await call("getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]);
-          swaps.set(s.signature, tx && !tx.meta?.err ? swapsOf(tx, fees, s.signature) : []);
-        }));
-      }
-      if (sigs.length < 1000) break;
-      before = sigs[sigs.length - 1].signature;
-    }
-    if (first) newest.set(pool, first);
+function record(sig, tx) {
+  const t = tx.blockTime || Math.floor(Date.now() / 1000);
+  for (const e of lp.eventsOf(program, tx.transaction.message, tx.meta.logMessages)) {
+    const v = e.values.map(Number);
+    if (e.kind === "launch") { created.set(e.accounts[2], t); continue; }
+    if (e.kind === "graduate") { graduated.set(e.accounts[0], t); continue; }
+    if (e.kind === "buyback") { buybacks.push({ t, sig, sol: v[0], lean: v[1] }); continue; }
+    if (e.kind === "claim") { claims.push({ t, sig, pool: e.accounts[1], creator: e.accounts[0], sol: v[0] }); continue; }
+    if (e.kind !== "trade") continue;
+    // a curve buy, the creator's buy in Launch, or an AMM swap: [side (1 buy), SOL, tokens, fee]
+    const buy = v[0] === 1;
+    const pool = e.op === 4 ? e.accounts[2] : e.accounts[1];
+    const user = e.accounts[0];
+    const sol = v[1], tokens = v[2], fee = v[3];
+    const net = buy ? sol - fee : sol; // a buy's SOL is what was paid, a sale's what the reserve paid
+    trades.push({ t, sig, pool, user, side: buy ? "buy" : "sell", sol: buy ? sol : sol - fee, tokens, fee,
+      price: tokens > 0 ? (net / 1e9) / (tokens / 1e6) : null, venue: e.op === 11 ? "amm" : "curve" });
   }
-  indexedAt = Date.now();
 }
-function keepIndexing() {
-  if (!indexing) indexing = indexSwaps().catch((e) => console.log("indexing:", e.message)).finally(() => { indexing = null; });
-  return indexing;
+
+let indexing = false;
+async function tick() {
+  if (indexing) return;
+  indexing = true;
+  try { await refreshPools(); } catch (e) { console.error("pools:", e.message); }
+  try { await indexOnce(); } catch (e) { console.error("index:", e.message); }
+  indexing = false;
 }
-setInterval(keepIndexing, 60000);
-keepIndexing();
+setInterval(tick, POLL).unref();
 
-
-/** A pool's price history as candles: B per A after each swap (real plus virtual reserves), bucketed. */
-function candles(pool, virtA, virtB, seconds, since) {
-  const list = [...swaps.values()].flat().filter((x) => x.pool === pool && x.resA != null && x.resB != null && x.t >= since).sort((a, b) => a.t - b.t);
+function candles(pool, seconds) {
   const out = [];
-  for (const x of list) {
-    const price = Number(x.resB + virtB) / Number(x.resA + virtA);
-    const at = Math.floor(x.t / seconds) * seconds;
-    const last = out[out.length - 1];
-    if (last && last.time === at) { last.high = Math.max(last.high, price); last.low = Math.min(last.low, price); last.close = price; last.trades++; }
-    else out.push({ time: at, open: last ? last.close : price, high: Math.max(price, last ? last.close : price), low: Math.min(price, last ? last.close : price), close: price, trades: 1 });
+  for (const x of trades) {
+    if (x.pool !== pool || x.price == null) continue;
+    const time = Math.floor(x.t / seconds) * seconds;
+    const c = out[out.length - 1];
+    if (c && c.time === time) { c.high = Math.max(c.high, x.price); c.low = Math.min(c.low, x.price); c.close = x.price; c.volume += x.sol / 1e9; }
+    else out.push({ time, open: c ? c.close : x.price, high: x.price, low: x.price, close: x.price, volume: x.sol / 1e9 });
   }
   return out;
 }
-/** Volume and fees between two unix times, by input mint, in raw units. */
-function volume(start, end) {
-  const vol = {}, fee = {};
-  let count = 0;
-  for (const list of swaps.values()) for (const s of list) {
-    if (s.t < start || s.t >= end) continue;
-    count++;
-    vol[s.mint] = ((BigInt(vol[s.mint] ?? 0)) + s.amount).toString();
-    fee[s.mint] = ((BigInt(fee[s.mint] ?? 0)) + (s.amount * BigInt(s.fee)) / 10000n).toString();
-  }
-  return { start, end, swaps: count, volume: vol, fees: fee, indexedThrough: Math.floor(indexedAt / 1000) };
-}
 
-// ------------------------------------------------------------------ launch metadata, on the volume
+// ------------------------------------------------------------------ launch metadata
 
-const DATA = process.env.DATA_DIR || "/data";
 const IMAGES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 const TYPES = Object.fromEntries(Object.entries(IMAGES).map(([t, e]) => [e, t]));
-try { mkdirSync(`${DATA}/m`, { recursive: true }); } catch {}
 const posted = new Map();
-
-/** Pins a file to IPFS through Pinata (PINATA_JWT): its gateway URL. */
 async function pin(bytes, filename, type) {
   const form = new FormData();
   form.append("file", new Blob([bytes], { type }), filename);
@@ -437,17 +316,14 @@ async function pin(bytes, filename, type) {
     method: "POST", headers: { Authorization: `Bearer ${process.env.PINATA_JWT.trim()}` }, body: form, signal: AbortSignal.timeout(30000),
   });
   if (!r.ok) throw new Error(`IPFS upload failed (${r.status})`);
-  // (Pinata's gateway: ipfs.io and dweb.link now answer with a notice, not the file)
   return `https://gateway.pinata.cloud/ipfs/${(await r.json()).IpfsHash}`;
 }
-
-/** A launch's metadata: its image and the token metadata JSON, pinned to IPFS when PINATA_JWT is set
- * (else kept on the service's volume). Returns the URI the token's metadata points at. */
 async function storeMetadata(body, base) {
   const text = (v, n) => String(v ?? "").trim().slice(0, n);
   const link = (v) => { const u = text(v, 200); return /^https:\/\/[^\s"<>]+$/.test(u) ? u : ""; };
   const name = text(body.name, 32), symbol = text(body.symbol, 10).replace(/\s/g, "");
   if (!name || !symbol) throw new Error("a name and a symbol are needed");
+  if (Buffer.byteLength(name) > 32 || Buffer.byteLength(symbol) > 10) throw new Error("the name is at most 32 bytes, the symbol 10");
   const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image || ""));
   if (!m) throw new Error("an image (png, jpeg, webp or gif) is needed");
   const bytes = Buffer.from(m[2], "base64");
@@ -459,14 +335,13 @@ async function storeMetadata(body, base) {
   const website = link(body.website), twitter = link(body.twitter), telegram = link(body.telegram);
   const json = {
     name, symbol, description: text(body.description, 500), image,
-    ...(website && { external_url: website }), ...(twitter && { twitter }), ...(telegram && { telegram }), ...(website && { website }),
-    extensions: Object.fromEntries([["twitter", twitter], ["telegram", telegram], ["website", website]].filter(([, v]) => v)),
+    ...(website && { external_url: website, website }), ...(twitter && { twitter }), ...(telegram && { telegram }),
     properties: { files: [{ uri: image, type: m[1] }], category: "image" },
     ...(process.env.SITE_URL && { createdOn: process.env.SITE_URL }),
   };
   if (ipfs) return { uri: await pin(Buffer.from(JSON.stringify(json)), `${symbol}.json`, "application/json"), image };
-  writeFileSync(`${DATA}/m/${id}.${ext}`, bytes);
-  writeFileSync(`${DATA}/m/${id}.json`, JSON.stringify(json));
+  writeFileSync(join(DATA, "m", `${id}.${ext}`), bytes);
+  writeFileSync(join(DATA, "m", `${id}.json`), JSON.stringify(json));
   return { uri: `${base}/m/${id}.json`, image };
 }
 
@@ -486,85 +361,92 @@ function send(res, status, body, type = "application/json", cache = "no-store") 
   res.writeHead(status, { "Content-Type": type, "Cache-Control": cache, "X-Content-Type-Options": "nosniff" });
   res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 }
+async function readBody(req, max) {
+  let raw = "";
+  for await (const chunk of req) { raw += chunk; if (raw.length > max) return null; }
+  return raw;
+}
+
+const STATIC = { "/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/theme.js": "theme.js", "/logo.svg": "logo.svg" };
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml" };
+const siteConfig = () => `window.LAUNCHPAD = ${JSON.stringify({
+  program: PROGRAM, api: "", rpc: "/api/rpc", cluster: CLUSTER, leanMint: config?.leanMint.toBase58() || local.leanMint || "",
+  source: "https://github.com/gatherdotfan/launchpad", devWallet: CLUSTER === "localnet",
+})};\n`;
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https: http://localhost:* http://127.0.0.1:*; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const server = http.createServer(async (req, res) => {
   cors(req, res);
   if (req.method === "OPTIONS") return send(res, 204, "");
   const url = new URL(req.url, "http://x");
+  const path = url.pathname;
   const ip = clientIp(req);
   try {
-    if (url.pathname === "/health") return send(res, 200, { ok: true, program: PROGRAM, upstream: UPSTREAM.includes("helius") ? "helius" : "public", indexedThrough: Math.floor(indexedAt / 1000), transactions: swaps.size });
-    if (url.pathname === "/pools" && req.method === "GET") return send(res, 200, await poolsBody(), "application/json", "public, max-age=5");
-    if (url.pathname === "/tokens" && req.method === "GET") {
-      if (tooMany(ip, false)) return send(res, 429, { error: "too many requests" });
-      return send(res, 200, await search(url.searchParams.get("q")), "application/json", "public, max-age=60");
+    if (path === "/health") return send(res, 200, { ok: true, program: PROGRAM, cluster: CLUSTER, pools: pools.size, trades: trades.length, poolsAt });
+    if (path === "/config.js") return send(res, 200, siteConfig(), "text/javascript; charset=utf-8");
+    if (path === "/api/pools") return send(res, 200, { at: poolsAt, pools: [...pools.values()].map(poolView) });
+    const one = /^\/api\/pool\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(path);
+    if (one) { const p = pools.get(one[1]); return p ? send(res, 200, poolView(p)) : send(res, 404, { error: "no such pool" }); }
+    if (path === "/api/trades") {
+      const pool = String(url.searchParams.get("pool") || "");
+      const limit = Math.min(200, Number(url.searchParams.get("limit")) || 50);
+      return send(res, 200, { pool, trades: trades.filter((t) => t.pool === pool).slice(-limit).reverse() });
     }
-    if (url.pathname === "/token-info" && req.method === "GET") {
-      if (tooMany(ip, false)) return send(res, 429, { error: "too many requests" });
-      const mints = String(url.searchParams.get("mints") || "").split(",").filter(isKey).slice(0, 100);
-      return send(res, 200, await tokenInfo(mints), "application/json", "public, max-age=30");
+    if (path === "/api/chart") {
+      const pool = String(url.searchParams.get("pool") || "");
+      const seconds = Math.max(15, Math.min(86400, Number(url.searchParams.get("interval")) || 60));
+      return send(res, 200, { pool, interval: seconds, candles: candles(pool, seconds) });
     }
-    if (url.pathname === "/volume" && req.method === "GET") {
-      const start = Number(url.searchParams.get("start")), end = Number(url.searchParams.get("end"));
-      if (!(start > 0 && end > start)) return send(res, 400, { error: "start and end: unix seconds" });
-      keepIndexing();
-      if (indexedAt / 1000 < end) return send(res, 503, { error: "not indexed that far yet", indexedThrough: Math.floor(indexedAt / 1000) });
-      return send(res, 200, volume(start, end), "application/json", "public, max-age=60");
+    if (path === "/api/stats") {
+      const c = config && plain(config);
+      const vault = config ? await connection.getTokenAccountBalance(config.buybackVault).then((r) => r.value.amount).catch(() => "0") : "0";
+      return send(res, 200, { config: c, buybackVault: vault, buybacks: buybacks.slice(-50).reverse(), pools: pools.size, trades: trades.length });
     }
-    if (url.pathname === "/metadata" && req.method === "POST") {
-      const now = Date.now(), r0 = posted.get(ip) || [];
-      const recentPosts = r0.filter((t) => now - t < 600000);
-      if (recentPosts.length >= 10) return send(res, 429, { error: "too many launches from here: wait a few minutes" });
-      let raw = "";
-      for await (const chunk of req) { raw += chunk; if (raw.length > 1_500_000) return send(res, 413, { error: "too large" }); }
+    const cr = /^\/api\/creator\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(path);
+    if (cr) return send(res, 200, { creator: cr[1], pools: [...pools.values()].filter((p) => p.kind === "launch" && p.creator.toBase58() === cr[1]).map(poolView), claims: claims.filter((c) => c.creator === cr[1]).reverse() });
+    if (path === "/api/metadata" && req.method === "POST") {
+      const now = Date.now(), recentPosts = (posted.get(ip) || []).filter((t) => now - t < 600000);
+      if (CLUSTER !== "localnet" && recentPosts.length >= 10) return send(res, 429, { error: "too many launches from here: wait a few minutes" });
+      const raw = await readBody(req, 1_500_000);
+      if (raw == null) return send(res, 413, { error: "too large" });
       let body = null;
       try { body = JSON.parse(raw); } catch { return send(res, 400, { error: "JSON, please" }); }
       try {
-        const out = await storeMetadata(body, `https://${req.headers.host}`);
+        const proto = LOCAL ? "http" : "https";
+        const out = await storeMetadata(body, process.env.PUBLIC_URL || `${proto}://${req.headers.host}`);
         posted.set(ip, [...recentPosts, now]);
         return send(res, 200, out);
       } catch (e) { return send(res, 400, { error: e.message }); }
     }
-    const mm = /^\/m\/([0-9a-f]{16})\.(json|png|jpg|webp|gif)$/.exec(url.pathname);
-    if (mm && req.method === "GET") {
-      const file = `${DATA}/m/${mm[1]}.${mm[2]}`;
+    const mm = /^\/m\/([0-9a-f]{16})\.(json|png|jpg|webp|gif)$/.exec(path);
+    if (mm) {
+      const file = join(DATA, "m", `${mm[1]}.${mm[2]}`);
       if (!existsSync(file)) return send(res, 404, { error: "not found" });
       res.writeHead(200, { "Content-Type": mm[2] === "json" ? "application/json" : TYPES[mm[2]], "Cache-Control": "public, max-age=31536000, immutable", "Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff" });
       return res.end(readFileSync(file));
     }
-    if ((url.pathname === "/chart" || url.pathname === "/trades") && req.method === "GET") {
-      const pool = String(url.searchParams.get("pool") || "");
-      if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(pool)) return send(res, 400, { error: "pool=<address>" });
-      const info = JSON.parse(await poolsBody()).pools.find((p) => p.address === pool);
-      if (!info) return send(res, 404, { error: "no such pool" });
-      const virtA = BigInt(info.virtA || 0), virtB = BigInt(info.virtB || 0);
-      if (url.pathname === "/trades") {
-        const limit = Math.min(200, Number(url.searchParams.get("limit")) || 50);
-        const list = [...swaps.values()].flat().filter((x) => x.pool === pool).sort((a, b) => b.t - a.t).slice(0, limit)
-          .map((x) => ({ t: x.t, sig: x.sig, user: x.user, side: x.mint === info.mintB ? "buy" : "sell", in: x.amount.toString(), out: x.out?.toString() ?? null,
-            price: x.resA != null ? Number(x.resB + virtB) / Number(x.resA + virtA) : null }));
-        return send(res, 200, { pool, trades: list, indexedThrough: Math.floor(indexedAt / 1000) }, "application/json", "public, max-age=5");
-      }
-      const seconds = Math.max(60, Math.min(86400, Number(url.searchParams.get("interval")) || 300));
-      const since = Number(url.searchParams.get("since")) || 0;
-      // the first price, for a launch: its virtual reserve over the supply it began with
-      const first = virtB > 0n ? { time: info.created || null, price: Number(virtB) / (Number(BigInt(info.resB) + virtB) * Number(info.resA) / Number(virtB)) } : null;
-      return send(res, 200, { pool, interval: seconds, first, candles: candles(pool, virtA, virtB, seconds, since), indexedThrough: Math.floor(indexedAt / 1000) }, "application/json", "public, max-age=10");
-    }
-    if (url.pathname === "/rpc" && req.method === "POST") {
-      // JSON only: a cross-site page can send text/plain without asking, but not JSON
+    if ((path === "/api/rpc" || path === "/rpc") && req.method === "POST") {
       if (!/^application\/json\b/i.test(req.headers["content-type"] || "")) return send(res, 415, { error: "Content-Type: application/json" });
-      let raw = "";
-      for await (const chunk of req) { raw += chunk; if (raw.length > 20000) return send(res, 413, { error: "too large" }); }
+      const raw = await readBody(req, 20000);
+      if (raw == null) return send(res, 413, { error: "too large" });
       let body = null;
       try { body = JSON.parse(raw); } catch {}
-      const r = await rpc(req, body, ip);
+      const r = await rpc(body, ip);
       return send(res, r.status, r.raw || r.json);
     }
-    if (url.pathname === "/") return send(res, 200, "Launchpad backend: /pools, /volume?start=&end=, /tokens?q=, /token-info?mints=, POST /rpc\n", "text/plain");
+    if (STATIC[path] && req.method === "GET") {
+      const file = join(SITE, STATIC[path]);
+      if (!existsSync(file)) return send(res, 404, path === "/app.js" ? "// build the site first: npm run web\n" : "not found", "text/plain");
+      res.writeHead(200, { "Content-Type": MIME[extname(file)], "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": CSP, "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer" });
+      return res.end(readFileSync(file));
+    }
     send(res, 404, { error: "not found" });
   } catch (e) {
     send(res, 502, { error: String(e.message || e) });
   }
 });
-server.listen(PORT, () => console.log(`launchpad backend on :${PORT}, upstream ${UPSTREAM.includes("helius") ? "helius" : UPSTREAM}`));
+
+await tick();
+server.listen(PORT, () => console.log(`launchpad backend on http://localhost:${PORT} (${CLUSTER}), program ${PROGRAM}, ${pools.size} pools, ${trades.length} trades indexed`));
+for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { save(); process.exit(0); });
