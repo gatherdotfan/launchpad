@@ -1,0 +1,13 @@
+{
+  "name": "launchpad",
+  "private": true,
+  "type": "module",
+  "workspaces": ["sdk", "web", "server", "keeper", "local"],
+  "scripts": {
+    "local": "bash local/start.sh",
+    "smoke": "node local/smoke.mjs",
+    "web": "npm run build -w web",
+    "serve": "node server/index.mjs",
+    "keeper": "node keeper/keeper.mjs"
+  }
+}

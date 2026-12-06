@@ -2,6 +2,14 @@
   "name": "launchpad-server",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=20" },
-  "scripts": { "start": "node index.mjs" }
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "@launchpad/sdk": "*",
+    "@solana/web3.js": "1.98.4"
+  }
 }

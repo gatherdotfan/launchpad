@@ -9,7 +9,7 @@ const PROGRAM = process.env.PROGRAM_ID || ""; // the launchpad program's address
 const ALLOWED = new Set([
   "getProgramAccounts", "getMultipleAccounts", "getAccountInfo", "getBalance", "getLatestBlockhash",
   "getMinimumBalanceForRentExemption", "getBlockHeight", "getSignatureStatuses", "sendTransaction",
-  "getTokenAccountBalance", "getSlot", "getTokenAccountsByOwner",
+  "getTokenAccountBalance", "getSlot", "getTokenAccountsByOwner", "getTokenSupply",
 ]);
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const key58 = (k) => Buffer.from([...k].reduce((n, c) => n * 58n + BigInt(B58.indexOf(c)), 0n).toString(16).padStart(64, "0"), "hex");
@@ -37,18 +37,16 @@ function pageTransaction(base64) {
   o += 32 * keys + 32; // the keys, the blockhash
   if (o > b.length) return false;
   const key = (j) => b.subarray(at + 32 * j, at + 32 * j + 32);
-  let ours = false;
   const n = len();
   for (let i = 0; i < n; i++) {
     if (o >= b.length) return false;
     const k = b[o++];
     if (k >= keys) return false;
     const p = key(k);
-    if (PROGRAM_KEY && p.equals(PROGRAM_KEY)) ours = true;
-    else if (!PAGE_PROGRAMS.some((q) => q.equals(p))) return false;
+    if (!(PROGRAM_KEY && p.equals(PROGRAM_KEY)) && !PAGE_PROGRAMS.some((q) => q.equals(p))) return false;
     skip(1); skip(1); // its accounts, its data
   }
-  return ours && o <= b.length;
+  return n > 0 && o <= b.length; // a launch's first transaction (its accounts) calls only the system and token programs
 }
 
 /** Requests in the last minute, by address: at most 240, of which 10 transactions. (Each instance of
