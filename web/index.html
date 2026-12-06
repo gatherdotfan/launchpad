@@ -1,0 +1,571 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Launchpad</title>
+<meta name="description" content="A Solana token launchpad whose program is written and proven in Lean 4.">
+<meta property="og:title" content="Launchpad">
+<meta property="og:description" content="A Solana token launchpad whose program is written and proven in Lean 4.">
+<meta name="theme-color" content="#0002fd">
+<link rel="icon" href="logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..700&family=Instrument+Sans:wght@400..600&family=Silkscreen&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="theme.js"></script>
+<style>
+  /* lean-amm's look, kept until the launchpad's own design (M12): white paper on blue, hard pixel shadows. */
+  :root {
+    --brand: #0002fd; --page: #0002fd; --on: #fff; --on-2: rgba(255,255,255,.82); --on-3: rgba(255,255,255,.62); --on-line: rgba(255,255,255,.26);
+    --paper: #fff; --paper-2: #f2f3ff; --paper-3: #e3e4ff; --ink: #07093f; --ink-2: #3f4386; --ink-3: #7477b2;
+    --accent: #0002fd; --deep: #00016e; --ok: #00a86b; --warn: #c27a00; --bad: #e5484d;
+    --display: "Bricolage Grotesque", "Instrument Sans", system-ui, sans-serif;
+    --sans: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --pixel: "Silkscreen", "Geist Mono", monospace; --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+    color-scheme: light;
+  }
+  :root[data-theme="night"] {
+    --page: #03042a; --on-line: rgba(255,255,255,.14); --paper: #0b0d47; --paper-2: #11145c; --paper-3: #1d2178;
+    --ink: #eef0ff; --ink-2: #b4b7ee; --ink-3: #8286ca; --accent: #7478ff; --deep: #000; --ok: #3fe0a0; --warn: #ffc24d; --bad: #ff7b7f;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--page); }
+  body { margin: 0; min-height: 100vh; background: var(--page); color: var(--on); font: 16px/1.5 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: clip; }
+  a { color: inherit; }
+  button { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px dashed currentColor; outline-offset: 3px; }
+  [hidden] { display: none !important; }
+  .tag { font-family: var(--pixel); text-transform: uppercase; letter-spacing: .03em; line-height: 1; font-weight: 400; }
+  .num { font-variant-numeric: tabular-nums; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding-left: max(20px, env(safe-area-inset-left)); padding-right: max(20px, env(safe-area-inset-right)); }
+
+  /* nav */
+  .nav { position: sticky; top: 0; z-index: 30; background: var(--page); }
+  .nav.scrolled { box-shadow: 0 1px 0 var(--on-line); }
+  .nav .wrap { display: flex; align-items: center; gap: 10px; height: 68px; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; margin-right: 14px; }
+  .brand img { width: 30px; height: auto; display: block; }
+  .brand span { font-family: var(--pixel); font-size: 20px; letter-spacing: .04em; }
+  .tabs { display: flex; gap: 2px; margin-right: auto; }
+  .tabs a { text-decoration: none; padding: 8px 14px; color: var(--on-2); font-weight: 500; position: relative; }
+  .tabs a:hover { color: var(--on); }
+  .tabs a[aria-current="page"] { color: var(--on); }
+  .tabs a[aria-current="page"]::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: 2px; height: 3px; background: var(--on); }
+  .iconbtn { height: 40px; min-width: 40px; display: inline-grid; place-items: center; background: none; border: 1px solid var(--on-line); color: var(--on); cursor: pointer; padding: 0 10px; }
+  .iconbtn:hover { border-color: var(--on); }
+  .iconbtn svg { width: 16px; height: 16px; shape-rendering: crispEdges; }
+  .connect { height: 40px; padding: 0 16px; border: 0; background: var(--paper); color: var(--accent); font-weight: 600; cursor: pointer; box-shadow: 4px 4px 0 var(--deep); white-space: nowrap; }
+  .connect:hover { transform: translate(-1px,-1px); box-shadow: 5px 5px 0 var(--deep); }
+  .connect.on { font-family: var(--mono); font-size: 14px; font-weight: 500; }
+  .connect .dot { display: inline-block; width: 8px; height: 8px; background: var(--ok); margin-right: 8px; vertical-align: 1px; }
+
+  main { padding-block: 28px 80px; }
+  .view[hidden] { display: none; }
+
+  /* paper surfaces */
+  .card { background: var(--paper); color: var(--ink); box-shadow: 10px 10px 0 var(--deep); }
+
+  /* ---------------- swap */
+  .swap-wrap { display: grid; justify-items: center; gap: 22px; }
+  .hero-line { text-align: center; display: grid; gap: 8px; max-width: 560px; }
+  .hero-line h1 { font-family: var(--display); font-weight: 650; font-size: clamp(34px, 5vw, 52px); line-height: 1; letter-spacing: -.03em; margin: 0; text-wrap: balance; }
+  .hero-line p { margin: 0; color: var(--on-2); }
+  .swap { width: 100%; max-width: 480px; padding: 18px; }
+  .swap-head { display: flex; align-items: center; justify-content: space-between; margin: 2px 4px 14px; }
+  .swap-head .tag { font-size: 14px; color: var(--accent); }
+  .slipchip { background: var(--paper-2); border: 0; color: var(--ink-2); padding: 6px 10px; font-size: 13px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+  .slipchip:hover { color: var(--accent); }
+  .slipchip svg { width: 13px; height: 13px; }
+  .box { background: var(--paper-2); padding: 14px 16px; display: grid; gap: 8px; border: 2px solid transparent; }
+  .box:focus-within { border-color: var(--paper-3); }
+  .box > * { min-width: 0; }
+  .box .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .box label, .box .lab { font-size: 13px; color: var(--ink-3); font-weight: 500; }
+  .amt { flex: 1; min-width: 0; border: 0; background: none; color: var(--ink); font: 600 32px/1.1 var(--display); letter-spacing: -.02em; padding: 0; outline: none; font-variant-numeric: tabular-nums; }
+  .amt::placeholder { color: var(--ink-3); opacity: .55; }
+  .amt[readonly] { cursor: default; }
+  .tok { display: inline-flex; align-items: center; gap: 8px; border: 0; background: var(--paper); color: var(--ink); padding: 7px 10px 7px 7px; font-weight: 600; cursor: pointer; white-space: nowrap; box-shadow: 3px 3px 0 var(--paper-3); }
+  .tok:hover { box-shadow: 3px 3px 0 var(--accent); }
+  .tok.empty { background: var(--accent); color: #fff; padding: 9px 14px; box-shadow: 3px 3px 0 var(--deep); }
+  .tok .caret { width: 10px; height: 10px; opacity: .7; }
+  .sub { font-size: 13px; color: var(--ink-3); display: flex; gap: 10px; align-items: center; justify-content: space-between; min-height: 20px; }
+  .sub .bal { display: inline-flex; gap: 6px; align-items: center; }
+  .pill { border: 0; background: var(--paper-3); color: var(--ink-2); font-size: 11px; font-family: var(--pixel); padding: 4px 7px; cursor: pointer; text-transform: uppercase; }
+  .pill:hover { color: var(--accent); }
+  .flip { display: grid; place-items: center; height: 6px; position: relative; z-index: 2; }
+  .flip button { width: 40px; height: 40px; border: 4px solid var(--paper); background: var(--paper-3); color: var(--accent); cursor: pointer; display: grid; place-items: center; }
+  .flip button:hover { background: var(--accent); color: #fff; }
+  .flip svg { width: 16px; height: 16px; shape-rendering: crispEdges; }
+  .rate { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 4px 0; font-size: 14px; color: var(--ink-2); min-height: 24px; }
+  .rate button { border: 0; background: none; color: var(--ink-2); cursor: pointer; padding: 0; display: inline-flex; gap: 6px; align-items: center; }
+  .rate button:hover { color: var(--accent); }
+  .rate .impact { font-size: 13px; }
+  .good { color: var(--ok) !important; } .warn { color: var(--warn) !important; } .bad { color: var(--bad) !important; }
+  details.more { margin: 6px 4px 0; font-size: 14px; color: var(--ink-2); }
+  details.more summary { cursor: pointer; list-style: none; color: var(--ink-3); font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
+  details.more summary::-webkit-details-marker { display: none; }
+  details.more summary::after { content: "▾"; }
+  details.more[open] summary::after { content: "▴"; }
+  .facts { display: grid; gap: 6px; padding: 10px 0 2px; }
+  .facts div { display: flex; justify-content: space-between; gap: 12px; }
+  .facts span { color: var(--ink-3); }
+  .facts b { font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .facts a { color: var(--accent); }
+  .go { width: 100%; height: 56px; margin-top: 14px; border: 0; background: var(--accent); color: #fff; font: 600 17px var(--sans); cursor: pointer; box-shadow: 5px 5px 0 var(--deep); transition: transform .08s, box-shadow .08s; }
+  :root[data-theme="night"] .go { background: var(--brand); }
+  .go:hover:not(:disabled) { transform: translate(-2px,-2px); box-shadow: 7px 7px 0 var(--deep); }
+  .go:active:not(:disabled) { transform: translate(3px,3px); box-shadow: 2px 2px 0 var(--deep); }
+  .go:disabled { background: var(--paper-3); color: var(--ink-3); box-shadow: none; cursor: not-allowed; }
+  .go.danger { background: var(--bad); }
+  .note { font-size: 13px; color: var(--ink-3); margin: 10px 4px 0; text-align: center; }
+  .note a { color: var(--accent); }
+  .trust { display: flex; flex-wrap: wrap; gap: 8px 18px; justify-content: center; font-size: 14px; color: var(--on-2); }
+  .trust a { text-decoration: none; display: inline-flex; gap: 8px; align-items: center; }
+  .trust a:hover { color: var(--on); text-decoration: underline; }
+  .trust i { width: 8px; height: 8px; background: var(--on); display: inline-block; }
+
+  /* token icons */
+  .ticon { width: 26px; height: 26px; display: inline-grid; place-items: center; flex: none; overflow: hidden; background: var(--paper-3); color: var(--ink-2); font: 600 12px var(--sans); border-radius: 50%; }
+  .ticon img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .pairicons { display: inline-flex; }
+  .pairicons .ticon + .ticon { margin-left: -9px; box-shadow: 0 0 0 2px var(--paper); }
+
+  /* ---------------- pools */
+  .vhead { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 16px 24px; margin-bottom: 22px; }
+  .vhead h2 { font-family: var(--display); font-weight: 650; font-size: clamp(32px, 4vw, 46px); letter-spacing: -.03em; line-height: 1; margin: 0 0 8px; }
+  .vhead p { margin: 0; color: var(--on-2); max-width: 560px; }
+  .stats { display: flex; gap: 14px; flex-wrap: wrap; }
+  .stat { background: var(--paper); color: var(--ink); padding: 12px 16px; min-width: 140px; box-shadow: 5px 5px 0 var(--deep); }
+  .stat .tag { font-size: 11px; color: var(--accent); display: block; margin-bottom: 6px; }
+  .stat b { font: 650 24px/1 var(--display); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 16px; }
+  .search { flex: 1 1 280px; min-width: 0; height: 46px; border: 0; padding: 0 16px; font: 15px var(--sans); background: var(--paper); color: var(--ink); }
+  .search:focus { outline: 2px solid var(--on); outline-offset: 0; }
+  .seg { display: inline-flex; background: var(--paper); padding: 4px; gap: 4px; }
+  .seg button { border: 0; background: none; color: var(--ink-2); padding: 7px 12px; cursor: pointer; font-size: 14px; font-weight: 500; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  .plist { display: grid; gap: 10px; }
+  .prow { display: grid; grid-template-columns: minmax(200px, 1.6fr) repeat(4, minmax(90px, 1fr)) auto; gap: 14px; align-items: center; background: var(--paper); color: var(--ink); padding: 14px 18px; }
+  .prow.headrow { background: none; color: var(--on-3); padding-block: 0; font-size: 12px; }
+  .prow.headrow span { font-family: var(--pixel); text-transform: uppercase; letter-spacing: .03em; }
+  .prow .pair { display: flex; gap: 12px; align-items: center; min-width: 0; }
+  .prow .pair b { display: block; font-weight: 600; }
+  .prow .pair small { color: var(--ink-3); font: 12px var(--mono); }
+  .prow .pair small a { color: inherit; }
+  .prow .k { display: none; font-size: 12px; color: var(--ink-3); }
+  .chip { display: inline-block; font: 12px var(--mono); background: var(--paper-2); color: var(--ink-2); padding: 3px 7px; }
+  .chip.mine { background: var(--accent); color: #fff; }
+  .acts { display: flex; gap: 8px; justify-content: end; }
+  .act { border: 0; background: var(--paper-2); color: var(--accent); padding: 8px 12px; font-weight: 600; font-size: 14px; cursor: pointer; white-space: nowrap; }
+  .act:hover { background: var(--accent); color: #fff; }
+  .act.primary { background: var(--accent); color: #fff; }
+  .empty-state { background: var(--paper); color: var(--ink-2); padding: 34px; text-align: center; }
+
+  /* ---------------- create */
+  .create { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 420px); gap: 28px; align-items: start; }
+  .panel { padding: 22px; display: grid; gap: 14px; }
+  .panel h3 { font-family: var(--display); font-weight: 600; font-size: 20px; margin: 0; letter-spacing: -.01em; }
+  .pairpick { display: grid; grid-template-columns: 1fr auto 1fr; gap: 10px; align-items: center; }
+  .pairpick .tok { justify-content: center; width: 100%; padding: 12px; }
+  .tiers { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .tiers button { border: 2px solid var(--paper-3); background: var(--paper); color: var(--ink); padding: 10px 6px; cursor: pointer; display: grid; gap: 2px; text-align: center; }
+  .tiers button b { font-weight: 600; }
+  .tiers button small { color: var(--ink-3); font-size: 11px; }
+  .tiers button[aria-pressed="true"] { border-color: var(--accent); background: var(--paper-2); }
+  .checks div { font-size: 14px; padding: 10px 12px; background: var(--paper-2); color: var(--ink-2); }
+  .checks div.bad { background: color-mix(in srgb, var(--bad) 12%, var(--paper)); color: var(--bad); }
+  .checks div.warn { background: color-mix(in srgb, var(--warn) 14%, var(--paper)); color: var(--ink); }
+  .checks button { border: 0; background: none; color: var(--accent); text-decoration: underline; cursor: pointer; padding: 0; }
+  .pricebox { background: var(--paper-2); padding: 12px 14px; display: grid; gap: 6px; font-size: 14px; }
+  .pricebox .line { display: flex; justify-content: space-between; gap: 10px; }
+  .pricebox .off { color: var(--bad); } .pricebox .close { color: var(--ok); }
+  .pricebox button { justify-self: start; border: 0; background: var(--accent); color: #fff; padding: 6px 10px; cursor: pointer; font-size: 13px; }
+  ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; counter-reset: s; }
+  ol.steps li { counter-increment: s; display: flex; gap: 10px; align-items: baseline; color: var(--ink-3); font-size: 14px; }
+  ol.steps li::before { content: counter(s); font-family: var(--pixel); width: 22px; height: 22px; display: inline-grid; place-items: center; background: var(--paper-3); color: var(--ink-2); flex: none; font-size: 12px; }
+  ol.steps li.now { color: var(--ink); } ol.steps li.now::before { background: var(--accent); color: #fff; }
+  ol.steps li.done::before { content: "✓"; background: var(--ok); color: #fff; }
+  .explain { color: var(--on-2); display: grid; gap: 14px; }
+  .explain h2 { font-family: var(--display); font-weight: 650; font-size: clamp(32px, 4vw, 46px); letter-spacing: -.03em; line-height: 1; margin: 0; color: var(--on); }
+  .explain p { margin: 0; max-width: 520px; }
+  .explain ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; max-width: 520px; }
+
+
+  /* ---------------- launch */
+  .launch { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 460px); gap: 28px; align-items: start; }
+  .field { display: grid; gap: 6px; }
+  .field label { font-size: 13px; color: var(--ink-3); font-weight: 500; }
+  .field input, .field textarea { border: 2px solid var(--paper-3); background: var(--paper); color: var(--ink); padding: 10px 12px; font: 15px var(--sans); width: 100%; }
+  .field textarea { min-height: 76px; resize: vertical; }
+  .field input:focus, .field textarea:focus { outline: none; border-color: var(--accent); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .drop { display: flex; gap: 14px; align-items: center; border: 2px dashed var(--paper-3); padding: 12px; cursor: pointer; }
+  .drop:hover, .drop.over { border-color: var(--accent); }
+  .drop img, .drop .ph { width: 72px; height: 72px; object-fit: cover; flex: none; background: var(--paper-2); display: grid; place-items: center; color: var(--ink-3); font-size: 26px; border-radius: 50%; }
+  .drop small { color: var(--ink-3); display: block; }
+  .curve { display: grid; gap: 10px; }
+  .curve .bar { height: 12px; background: var(--paper-3); position: relative; }
+  .curve .bar span { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
+  .milestones { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-3); }
+  .badge-l { display: inline-block; font: 11px var(--pixel); text-transform: uppercase; padding: 3px 6px; background: var(--accent); color: #fff; margin-left: 6px; vertical-align: 2px; }
+  .badge-l.done { background: var(--ok); }
+  .prog { height: 6px; background: var(--paper-3); margin-top: 6px; position: relative; max-width: 180px; }
+  .prog span { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
+  @media (max-width: 900px) { .launch { grid-template-columns: 1fr; } }
+
+  .feed-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 12px; margin: 0 0 14px; }
+  .feed-head h2 { font-family: var(--display); font-weight: 650; font-size: clamp(28px, 3.4vw, 38px); letter-spacing: -.03em; margin: 0; }
+  .feed { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; margin-bottom: 40px; }
+  .lcard { background: var(--paper); color: var(--ink); padding: 14px; display: grid; gap: 10px; box-shadow: 6px 6px 0 var(--deep); cursor: pointer; border: 0; text-align: left; font: inherit; }
+  .lcard:hover { transform: translate(-1px,-1px); box-shadow: 7px 7px 0 var(--deep); }
+  .lcard .top { display: flex; gap: 12px; align-items: center; min-width: 0; }
+  .lcard .top img, .lcard .top .ph { width: 52px; height: 52px; border-radius: 50%; object-fit: cover; flex: none; background: var(--paper-3); display: grid; place-items: center; font-weight: 600; color: var(--ink-2); }
+  .lcard .nm { min-width: 0; display: grid; }
+  .lcard .nm b { font-weight: 650; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lcard .nm small { color: var(--ink-3); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lcard .row3 { display: flex; justify-content: space-between; font-size: 13px; color: var(--ink-3); }
+  .lcard .row3 b { color: var(--ink); font-weight: 600; font-size: 15px; }
+  .lcard .prog { max-width: none; height: 8px; margin: 0; }
+  .strip { width: 100%; max-width: 980px; }
+  .strip .feed { margin-bottom: 0; }
+
+  /* ---------------- token page */
+  .back { color: var(--on-2); text-decoration: none; font-size: 14px; display: inline-block; margin-bottom: 14px; }
+  .back:hover { color: var(--on); }
+  .tk-head { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin-bottom: 18px; }
+  .tk-head img, .tk-head .ph { width: 68px; height: 68px; border-radius: 50%; object-fit: cover; background: var(--paper); flex: none; box-shadow: 4px 4px 0 var(--deep); display: grid; place-items: center; color: var(--ink-2); font: 600 24px var(--display); }
+  .tk-head h1 { font: 650 clamp(28px, 4vw, 40px)/1 var(--display); letter-spacing: -.03em; margin: 0; }
+  .tk-head .sub2 { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-top: 8px; color: var(--on-2); font-size: 14px; }
+  .tk-head .sub2 a { color: var(--on-2); text-decoration: none; display: inline-flex; gap: 6px; align-items: center; }
+  .tk-head .sub2 a:hover { color: var(--on); }
+  .copyaddr { background: none; border: 1px solid var(--on-line); color: var(--on-2); font: 12px var(--mono); padding: 4px 8px; cursor: pointer; }
+  .copyaddr:hover { color: var(--on); border-color: var(--on); }
+  .tk-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 420px); gap: 24px; align-items: start; }
+  .tk-main { display: grid; gap: 18px; min-width: 0; }
+  .tk-side { position: sticky; top: 84px; display: grid; gap: 12px; }
+  .tk-side .swap { max-width: none; }
+  .chartcard { padding: 16px 16px 8px; }
+  .chartbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .chartbar .px { display: grid; }
+  .chartbar .px b { font: 650 26px/1.1 var(--display); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .chartbar .px span { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .seg.small button { padding: 5px 9px; font-size: 13px; }
+  .seg.light { background: var(--paper-2); }
+  #chart { height: 380px; width: 100%; }
+  .chart-empty { height: 380px; display: grid; place-items: center; color: var(--ink-3); text-align: center; padding: 20px; }
+  .tk-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .tk-stats .stat { min-width: 0; }
+  .tk-stats .stat b { font-size: 20px; }
+  .bond { display: grid; gap: 8px; }
+  .bond .bar { height: 14px; background: var(--paper-3); position: relative; }
+  .bond .bar span { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
+  .bond .bar span.done { background: var(--ok); }
+  table.trades { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+  table.trades th { text-align: left; font: 400 11px var(--pixel); text-transform: uppercase; color: var(--ink-3); padding: 6px 8px; border-bottom: 1px solid var(--paper-3); }
+  table.trades td { padding: 8px; border-bottom: 1px solid var(--paper-2); }
+  table.trades td.r, table.trades th.r { text-align: right; }
+  table.trades a { color: var(--ink-2); text-decoration: none; font-family: var(--mono); font-size: 12px; }
+  table.trades a:hover { color: var(--accent); }
+  .buy { color: var(--ok); font-weight: 600; } .sell { color: var(--bad); font-weight: 600; }
+  .bs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: var(--paper); padding: 6px; box-shadow: 6px 6px 0 var(--deep); }
+  .bs button { border: 0; padding: 10px; font-weight: 650; cursor: pointer; background: var(--paper-2); color: var(--ink-2); }
+  .bs button[aria-pressed="true"].b { background: var(--ok); color: #fff; }
+  .bs button[aria-pressed="true"].s { background: var(--bad); color: #fff; }
+  @media (max-width: 960px) { .tk-grid { grid-template-columns: 1fr; } .tk-side { position: static; } .tk-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  /* dialogs */
+  dialog { border: 0; padding: 0; background: none; color: var(--ink); max-width: calc(100vw - 24px); }
+  dialog::backdrop { background: rgba(2, 3, 40, .55); backdrop-filter: blur(2px); }
+  .menu { background: var(--paper); color: var(--ink); padding: 20px; width: 440px; max-width: 100%; box-shadow: 10px 10px 0 var(--deep); display: grid; gap: 12px; }
+  .menu h3 { margin: 0; font: 600 20px var(--display); letter-spacing: -.01em; }
+  .phead { display: flex; justify-content: space-between; align-items: center; }
+  .x { border: 0; background: none; font-size: 18px; cursor: pointer; color: var(--ink-3); padding: 4px 8px; }
+  .x:hover { color: var(--ink); }
+  .menu input { height: 46px; border: 2px solid var(--paper-3); background: var(--paper); color: var(--ink); padding: 0 14px; font: 15px var(--sans); width: 100%; }
+  .menu input:focus { outline: none; border-color: var(--accent); }
+  .menu input.amt { height: auto; border: 0; padding: 0; background: none; font: 600 28px/1.1 var(--display); }
+  .menu label { font-size: 13px; color: var(--ink-3); font-weight: 500; }
+  .menu .sub { font-size: 13px; color: var(--ink-3); margin: 0; }
+  #walletList { display: grid; gap: 8px; }
+  #walletList .w { display: flex; gap: 12px; align-items: center; border: 0; background: var(--paper-2); padding: 12px; cursor: pointer; font-weight: 600; text-align: left; }
+  #walletList .w:hover { background: var(--paper-3); }
+  #walletList .w img { width: 28px; height: 28px; }
+  .picker { width: 460px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip-t { display: inline-flex; gap: 6px; align-items: center; border: 1px solid var(--paper-3); background: var(--paper); color: var(--ink); padding: 5px 9px 5px 5px; cursor: pointer; font-weight: 600; font-size: 14px; }
+  .chip-t:hover { border-color: var(--accent); }
+  .chip-t .ticon { width: 20px; height: 20px; }
+  .plist2 { max-height: min(52vh, 420px); overflow-y: auto; display: grid; align-content: start; margin: 0 -8px; }
+  .psec { font-size: 12px; color: var(--ink-3); padding: 8px; font-family: var(--pixel); text-transform: uppercase; letter-spacing: .03em; }
+  .trow { display: flex; gap: 12px; align-items: center; border: 0; background: none; color: var(--ink); padding: 9px 8px; cursor: pointer; text-align: left; width: 100%; }
+  .trow:hover { background: var(--paper-2); }
+  .trow .ticon { width: 34px; height: 34px; }
+  .tname { flex: 1; min-width: 0; display: grid; }
+  .tname b { font-weight: 600; }
+  .tname small { color: var(--ink-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tbal { text-align: right; font-variant-numeric: tabular-nums; display: grid; font-weight: 500; }
+  .tbal small { color: var(--ink-3); font-size: 12px; font-weight: 400; }
+  .badge { display: inline-block; font-size: 10px; font-family: var(--pixel); text-transform: uppercase; padding: 2px 5px; margin-left: 6px; background: var(--paper-3); color: var(--ink-2); vertical-align: 2px; }
+  .badge.ok { background: color-mix(in srgb, var(--ok) 16%, var(--paper)); color: var(--ok); }
+  .badge.warn { background: color-mix(in srgb, var(--warn) 18%, var(--paper)); color: var(--warn); }
+  .pnote { font-size: 12px; color: var(--ink-3); margin: 0; }
+  .presets { display: grid; grid-template-columns: repeat(3, 1fr) 1.3fr; gap: 8px; }
+  .presets button { border: 2px solid var(--paper-3); background: var(--paper); color: var(--ink); height: 42px; cursor: pointer; font-weight: 600; }
+  .presets button[aria-pressed="true"] { border-color: var(--accent); background: var(--paper-2); }
+  .presets input { height: 42px; text-align: right; }
+  .review .big { display: grid; gap: 6px; background: var(--paper-2); padding: 14px; }
+  .review .big .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .review .big b { font: 650 24px var(--display); letter-spacing: -.02em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .review .big .tk { display: inline-flex; gap: 8px; align-items: center; font-weight: 600; white-space: nowrap; }
+  .review .arrow { text-align: center; color: var(--ink-3); }
+  .tabs2 { display: flex; gap: 4px; background: var(--paper-2); padding: 4px; }
+  .tabs2 button { flex: 1; border: 0; background: none; padding: 9px; cursor: pointer; font-weight: 600; color: var(--ink-2); }
+  .tabs2 button[aria-selected="true"] { background: var(--paper); color: var(--accent); }
+  .ways { display: grid; gap: 6px; margin-top: 12px; }
+  .ways button { display: flex; justify-content: space-between; align-items: center; gap: 10px; text-align: left; border: 1px solid var(--paper-3); background: var(--paper); color: var(--ink); padding: 10px 12px; cursor: pointer; font: inherit; }
+  .ways button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+  .ways button:disabled { opacity: .55; cursor: not-allowed; }
+  .ways b { display: block; font-weight: 600; } .ways small { display: block; color: var(--ink-3); font-size: 12px; margin-top: 2px; }
+  .ways .amt2 { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .peg { border: 1px solid var(--paper-3); background: var(--paper-2); padding: 12px 14px; margin: 14px 0; color: var(--ink); font-size: 14px; }
+  .peg b { font-weight: 600; } .peg ol { margin: 8px 0 0; padding-left: 18px; } .peg li { margin: 3px 0; }
+  .unstakes { display: grid; gap: 6px; }
+  .unstakes div { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .unstakes .go { width: auto; padding: 6px 14px; margin: 0; font-size: 13px; }
+  .pcts { display: flex; gap: 6px; }
+  .pcts button { flex: 1; }
+
+  /* toasts */
+  #toasts { position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); display: grid; gap: 10px; z-index: 60; width: min(380px, calc(100vw - 32px)); }
+  .toast { background: var(--paper); color: var(--ink); padding: 14px 16px; box-shadow: 6px 6px 0 var(--deep); display: grid; gap: 4px; border-left: 4px solid var(--accent); font-size: 14px; }
+  .toast b { font-weight: 600; }
+  .toast.ok { border-color: var(--ok); } .toast.bad { border-color: var(--bad); }
+  .toast a { color: var(--accent); }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; vertical-align: -1px; margin-right: 8px; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+
+  footer { border-top: 1px solid var(--on-line); padding-block: 28px 40px; color: var(--on-3); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; }
+  footer nav { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+  footer a { color: var(--on-2); text-decoration: none; } footer a:hover { color: var(--on); text-decoration: underline; }
+
+  @media (max-width: 900px) {
+    .create { grid-template-columns: 1fr; }
+    .prow { grid-template-columns: 1fr 1fr; }
+    .prow.headrow { display: none; }
+    .prow .pair { grid-column: 1 / -1; }
+    .prow .k { display: block; }
+    .acts { grid-column: 1 / -1; justify-content: stretch; } .acts .act { flex: 1; }
+  }
+  @media (max-width: 620px) {
+    .tabs a { padding: 8px 9px; } .tabs a[aria-current="page"]::after { left: 9px; right: 9px; }
+    .brand span, .hide-s { display: none; }
+    .swap { padding: 14px; } .amt { font-size: 28px; }
+    .tiers { grid-template-columns: repeat(2, 1fr); }
+    .nav .wrap { gap: 6px; } .brand { margin-right: 4px; }
+    .connect { padding: 0 10px; font-size: 14px; } .connect.on { font-size: 12px; }
+    #theme { display: none; }
+    .trust { font-size: 13px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header class="nav" id="nav">
+  <div class="wrap">
+    <a class="brand" href="#swap" aria-label="Launchpad"><img src="logo.svg" alt=""><span>LAUNCHPAD</span></a>
+    <nav class="tabs" aria-label="Sections">
+      <a href="#swap" data-view="swap">Swap</a>
+      <a href="#pools" data-view="pools">Pools</a>
+      <a href="#create" data-view="create">Create</a>
+    </nav>
+    <button class="iconbtn" id="theme" type="button" aria-label="Switch between blue and night" title="Theme">
+      <svg viewBox="0 0 7 7" aria-hidden="true"><path fill="currentColor" d="M2 0h3v1H2zM1 1h1v1H1zM0 2h1v3H0zM1 5h1v1H1zM2 6h3v1H2zM5 5h1v1H5zM6 4h1v1H6zM3 1h1v1H3zM2 2h1v3H2zM3 5h2v1H3z"/></svg>
+    </button>
+    <button class="iconbtn hide-s" id="settings" type="button" aria-label="Settings" title="Settings">
+      <svg viewBox="0 0 8 8" aria-hidden="true"><path fill="currentColor" d="M3 0h2v1h1v1h1v2H6v1h1v2H6v1H5v-1H3v1H2V7H1V5h1V4H1V2h1V1h1zm0 3v2h2V3z"/></svg>
+    </button>
+    <button class="connect" id="connect" type="button">Connect</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- ======================= swap ======================= -->
+  <section class="view" id="view-swap" aria-labelledby="swapTitle">
+    <div class="swap-wrap">
+      <div class="hero-line">
+        <h1 id="swapTitle">Swap on a market written in Lean.</h1>
+        <p>0% platform fee. The program's arithmetic is proven, and its build is verified on Solscan.</p>
+      </div>
+      <div class="card swap">
+        <div class="swap-head">
+          <span class="tag">swap</span>
+          <button class="slipchip" id="slipBtn" type="button" aria-label="Slippage settings">
+            <svg viewBox="0 0 8 8" aria-hidden="true"><path fill="currentColor" d="M3 0h2v1h1v1h1v2H6v1h1v2H6v1H5v-1H3v1H2V7H1V5h1V4H1V2h1V1h1zm0 3v2h2V3z"/></svg>
+            <span id="slipLabel">0.5% slippage</span>
+          </button>
+        </div>
+        <div class="box">
+          <div class="row"><label for="swapIn">You pay</label><span class="sub bal num" id="swapBalWrap"></span></div>
+          <div class="row">
+            <input class="amt" id="swapIn" inputmode="decimal" autocomplete="off" placeholder="0" aria-label="Amount you pay">
+            <button class="tok" id="swapInBtn" type="button"></button>
+          </div>
+          <div class="sub"><span class="num" id="swapInUsd">&nbsp;</span><span class="bal"><button class="pill" id="swapHalf" type="button">Half</button><button class="pill" id="swapMax" type="button">Max</button></span></div>
+        </div>
+        <div class="flip"><button id="swapFlip" type="button" aria-label="Swap the two tokens">
+          <svg viewBox="0 0 8 8" aria-hidden="true"><path fill="currentColor" d="M2 0h1v5h1v1H3v1H2V6H1V5h1zM5 1h1v1h1v1H6v5H5V3H4V2h1z"/></svg></button></div>
+        <div class="box">
+          <div class="row"><label for="swapOut">You receive</label><span class="sub bal num" id="swapOutBal"></span></div>
+          <div class="row">
+            <input class="amt" id="swapOut" readonly tabindex="-1" placeholder="0" aria-label="Amount you receive">
+            <button class="tok" id="swapOutBtn" type="button"></button>
+          </div>
+          <div class="sub"><span class="num" id="swapOutUsd">&nbsp;</span><span class="num" id="swapOutDiff"></span></div>
+        </div>
+        <div class="rate"><button type="button" id="rateBtn" title="Show the price the other way"></button><span class="impact num" id="impactLine"></span></div>
+        <details class="more" id="more"><summary>Details</summary><div class="facts" id="swapFacts"></div></details>
+        <button class="go" id="swapGo" type="button">Connect a wallet</button>
+        <p class="note" id="swapNote"></p>
+      </div>
+      <div class="trust">
+        <a id="trustVerify" href="#" target="_blank" rel="noopener"><i></i>Verified build on Solscan</a>
+        <a id="trustSource" href="#" target="_blank" rel="noopener"><i></i>Source and proofs</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= pools ======================= -->
+  <section class="view" id="view-pools" hidden>
+    <div class="vhead">
+      <div><h2>Pools</h2><p>Every pool of the program, read from the chain. Liquidity providers earn the pool's whole fee: there is no platform cut.</p></div>
+      <div class="stats">
+        <div class="stat"><span class="tag">pools</span><b id="statPools">–</b></div>
+        <div class="stat"><span class="tag">liquidity</span><b id="statTvl">–</b></div>
+        <div class="stat"><span class="tag">platform fee</span><b>0%</b></div>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input class="search" id="poolSearch" type="search" placeholder="Search by token, symbol or address" aria-label="Search pools">
+      <div class="seg" role="group" aria-label="Which pools">
+        <button type="button" id="fAll" aria-pressed="true">All</button>
+        <button type="button" id="fMine" aria-pressed="false">My positions</button>
+      </div>
+      <a class="act primary" href="#create">+ New pool</a>
+    </div>
+    <div class="plist" id="poolList"><div class="empty-state">Loading pools…</div></div>
+  </section>
+
+  <!-- ======================= create ======================= -->
+  <section class="view" id="view-create" hidden>
+    <div class="create">
+      <div class="explain">
+        <h2>Open a pool</h2>
+        <p>Pick two tokens, then make the first deposit, which sets the price. Anyone can trade against it from then on, with no swap fee.</p>
+        <ul>
+          <li>Two transactions: the pool is opened, then funded. Both are signed in your wallet.</li>
+          <li>No swap fee: traders pay nothing to the pool or to us.</li>
+          <li>About 0.009 SOL of rent stays in the pool's accounts.</li>
+          <li>1,000 LP units of the first deposit stay locked in the pool, so it can never be emptied to a price of zero.</li>
+          <li>Tokens with transfer fees, transfer hooks, permanent delegates or pausing can't be pooled: their balance could drift from the pool's count.</li>
+        </ul>
+      </div>
+      <div class="card panel">
+        <h3>New pool</h3>
+        <div class="pairpick">
+          <button class="tok" id="openABtn" type="button"></button>
+          <button class="iconbtn" id="openFlip" type="button" aria-label="Swap the two tokens" style="color: var(--ink); border-color: var(--paper-3)">⇄</button>
+          <button class="tok" id="openBBtn" type="button"></button>
+        </div>
+        <div class="facts" style="padding:0"><div><span>Swap fee</span><b class="good">0%</b></div></div>
+        <details class="more" style="margin:0"><summary>A pool with a fee</summary>
+          <p style="margin:8px 0 0;font-size:13px;color:var(--ink-2)">This page opens pools with no swap fee. The program itself takes any fee from 0% to 10%, set when a pool is opened and paid entirely to its liquidity providers. To open one, call OpenPool with the fee in hundredths of a percent: see <a id="feeDocs" href="#" target="_blank" rel="noopener" style="color:var(--accent)">opening a pool with a fee</a>.</p>
+        </details>
+        <div hidden id="openTiers"><button type="button" data-fee="0" aria-pressed="true"></button></div>
+        <div class="checks" id="openChecks" style="display:grid;gap:8px"></div>
+        <div class="box"><div class="row"><label for="openAmtA">First deposit, <span id="openALab">A</span></label><span class="sub bal num">Balance <span id="openABal">–</span><button class="pill" id="openAMax" type="button">Max</button></span></div>
+          <div class="row"><input class="amt" id="openAmtA" inputmode="decimal" autocomplete="off" placeholder="0"></div><div class="sub"><span class="num" id="openAUsd">&nbsp;</span></div></div>
+        <div class="box"><div class="row"><label for="openAmtB">First deposit, <span id="openBLab">B</span></label><span class="sub bal num">Balance <span id="openBBal">–</span><button class="pill" id="openBMax" type="button">Max</button></span></div>
+          <div class="row"><input class="amt" id="openAmtB" inputmode="decimal" autocomplete="off" placeholder="0"></div><div class="sub"><span class="num" id="openBUsd">&nbsp;</span></div></div>
+        <div class="pricebox" id="openPrice" hidden></div>
+        <div class="facts" id="openFacts"></div>
+        <ol class="steps" id="openSteps"><li data-s="1">Open the pool</li><li data-s="2">Make the first deposit</li></ol>
+        <button class="go" id="openGo" type="button" style="margin-top:0">Connect a wallet</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Launchpad · open source (Apache-2.0) · forked from lean-amm, a constant-product market written in Lean 4</span>
+    <nav aria-label="More">
+      <a id="footProgram" href="#" target="_blank" rel="noopener">Program</a>
+      <a id="footSource" href="#" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+<!-- dialogs -->
+<dialog id="walletDialog"><div class="menu">
+  <div class="phead"><h3>Connect a wallet</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
+  <div id="walletList"></div>
+  <p class="sub" id="noWallet" hidden>No Solana wallet found in this browser. Install Phantom, Solflare or Backpack, then reload.</p>
+</div></dialog>
+
+<dialog id="tokenDialog"><div class="menu picker">
+  <div class="phead"><h3 id="pickTitle">Select a token</h3><button type="button" class="x" id="pickClose" aria-label="Close">✕</button></div>
+  <input id="pickSearch" placeholder="Search name, symbol or paste a mint address" autocomplete="off" spellcheck="false">
+  <div class="chips" id="pickPopular"></div>
+  <div class="plist2" id="pickList"></div>
+  <p class="pnote">Names and icons come from Jupiter, which marks the tokens it has verified. Anyone can name a token anything: the start of its mint address is shown so a look-alike can't pass for the real one.</p>
+</div></dialog>
+
+<dialog id="slipDialog"><div class="menu">
+  <div class="phead"><h3>Slippage tolerance</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
+  <p class="sub">The swap is refused if the price moves against you by more than this before it lands.</p>
+  <div class="presets" id="slipPresets">
+    <button type="button" data-v="10">0.1%</button><button type="button" data-v="50">0.5%</button><button type="button" data-v="100">1%</button>
+    <input id="slipCustom" inputmode="decimal" placeholder="Custom %" aria-label="Custom slippage, percent">
+  </div>
+  <p class="sub" id="slipWarn"></p>
+</div></dialog>
+
+<dialog id="reviewDialog"><div class="menu review">
+  <div class="phead"><h3>Review swap</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
+  <div class="big"><span class="lab" style="font-size:13px;color:var(--ink-3)">You pay</span><div class="row"><b id="rvIn"></b><span class="tk" id="rvInTok"></span></div></div>
+  <div class="arrow">↓</div>
+  <div class="big"><span class="lab" style="font-size:13px;color:var(--ink-3)">You receive, about</span><div class="row"><b id="rvOut"></b><span class="tk" id="rvOutTok"></span></div></div>
+  <div class="facts" id="rvFacts"></div>
+  <button class="go" id="rvGo" type="button" style="margin-top:4px">Confirm swap</button>
+</div></dialog>
+
+<dialog id="manageDialog"><div class="menu" style="width:480px">
+  <div class="phead"><h3 id="mgTitle">Pool</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
+  <div class="facts" id="mgFacts" style="padding:0"></div>
+  <div class="tabs2" role="tablist"><button type="button" role="tab" id="tabDep" aria-selected="true">Deposit</button><button type="button" role="tab" id="tabWd" aria-selected="false">Withdraw</button></div>
+  <div id="depPane" style="display:grid;gap:10px">
+    <div class="box"><div class="row"><label for="depA"><span id="depALab">A</span></label><span class="sub bal num">Balance <span id="depABal">–</span><button class="pill" id="depAMax" type="button">Max</button></span></div><div class="row"><input class="amt" id="depA" inputmode="decimal" autocomplete="off" placeholder="0"></div></div>
+    <div class="box"><div class="row"><label for="depB"><span id="depBLab">B</span></label><span class="sub bal num">Balance <span id="depBBal">–</span><button class="pill" id="depBMax" type="button">Max</button></span></div><div class="row"><input class="amt" id="depB" inputmode="decimal" autocomplete="off" placeholder="0"></div></div>
+    <div class="facts" id="depFacts"></div>
+    <button class="go" id="depGo" type="button" style="margin-top:0">Deposit</button>
+  </div>
+  <div id="wdPane" style="display:grid;gap:10px" hidden>
+    <div class="box"><div class="row"><label for="wdAmt">LP tokens</label><span class="sub bal num">You hold <span id="wdBal">–</span></span></div><div class="row"><input class="amt" id="wdAmt" inputmode="decimal" autocomplete="off" placeholder="0"></div>
+      <div class="pcts"><button class="pill" type="button" data-p="25">25%</button><button class="pill" type="button" data-p="50">50%</button><button class="pill" type="button" data-p="75">75%</button><button class="pill" type="button" data-p="100">Max</button></div></div>
+    <div class="facts" id="wdFacts"></div>
+    <button class="go" id="wdGo" type="button" style="margin-top:0">Withdraw</button>
+  </div>
+</div></dialog>
+
+<dialog id="settingsDialog"><div class="menu">
+  <div class="phead"><h3>Settings</h3><button type="button" class="x" data-close aria-label="Close">✕</button></div>
+  <label for="setPrio">Priority fee (micro-lamports per compute unit)</label><input id="setPrio" inputmode="numeric">
+  <label for="setRpc">RPC endpoint (leave empty for this site's)</label><input id="setRpc" placeholder="https://…">
+  <button class="go" id="setSave" type="button" style="margin-top:4px">Save</button>
+</div></dialog>
+
+<div id="toasts" aria-live="polite"></div>
+<script src="config.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,56 @@
+name = "launchpad"
+version = "0.1.0"
+defaultTargets = ["LeanAmm"]
+
+[[require]]
+name = "lean-svm"
+git = "https://github.com/aeyakovenko/lean-svm"
+rev = "0b534f9df7dbb53c39579a1c89f827b26ae20e42"
+
+# Kit, the sBPF semantics and the automatic prover (Phase 3): https://github.com/MidTermDev/lean-solana-kit
+[[require]]
+name = "lean-solana-kit"
+git = "https://github.com/MidTermDev/lean-solana-kit"
+rev = "v0.2.0"
+
+[[lean_lib]]
+name = "LeanAmm"
+
+# The Lean source run on a compiled program's input (scripts/refine.sh)
+[[lean_exe]]
+name = "refine"
+root = "Refine"
+
+[[lean_lib]]
+name = "RefineRuntime"
+
+[[lean_exe]]
+name = "refine2"
+root = "Refine2"
+
+[[lean_exe]]
+name = "refine-ex"
+root = "RefineEx"
+
+# The live AMM with Kit: what each instruction is meant to do (Summary.lean says what is proven), a run of the
+# deployed bytes that exits with 0 (Deployed.lean), a model call handler meeting the assumptions (Handler.lean)
+[[lean_lib]]
+name = "AmmProofs"
+globs = ["AmmProofs.+"]
+
+# Reference programs built from Kit, with their proofs (Phase 3)
+[[lean_lib]]
+name = "RefProgs"
+globs = ["RefProgs.+"]
+
+# The compiled program against its Lean source, proven (Phase 2): sBPF v3 as a definition, and its check
+# against leanClient's model
+[[lean_lib]]
+name = "AmmSpec"
+globs = ["AmmSpec.+"]
+# (symbolic runs build deep terms: a larger thread stack for the kernel)
+moreLeanArgs = ["--tstack=1048576"]
+
+[[lean_exe]]
+name = "spec-image"
+root = "SpecImage"
