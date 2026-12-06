@@ -72,14 +72,7 @@ theorem entrypoint_graduate {s s' : SvmState} {u : Unit}
     1000 < firstShares ammTokens (s.readU64 (acc s 0 + 88 + 216)) ∧
     ((graduatedPool s (acc s 0)).readU64 (acc s 1 + 88 + 360)).toNat + 1 < 2 ^ 64 ∧
     s' = graduated s (acc s 0) (acc s 1) := by
-  unfold Launchpad.entrypoint Input.parseIxOnly Input.numAccounts Input.firstAccount loadU8 at h
-  have hop' : s.readU8 (Spec.skipV s (17179869184 + 8) (s.readU64 17179869184).toNat + 8) = 7 := hop
-  set_option simprocs false in simp only [bind_bind', load64_bind, load8_bind, skipAccounts_bind, pure_bind', require_bind, UInt64.add_zero] at h
-  generalize s.readU8 (Spec.skipV s (17179869184 + 8) (s.readU64 17179869184).toNat + 8) = b at h hop'
-  subst hop'
-  simp (config := { decide := true }) only [ite_false, ite_true, require_bind, ite_err_ok, beq_iff_eq,
-    decide_eq_true_eq] at h
-  obtain ⟨hlen, hn, h⟩ := h
+  entry_intro h hop s hlen hn
   obtain ⟨g0, g1, g2, g3, g4, g5, g6, g7, g8, g9⟩ := graduate_ok h
   have e1 : acc s 1 = Spec.nextAcc s 17179869192 := rfl
   simp only [nAcc, ixAt, acc, progIdOf, e1, UInt64.reduceAdd] at *

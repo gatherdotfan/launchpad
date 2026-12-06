@@ -74,11 +74,20 @@ theorem ite_err_ok {α : Type} {c : Prop} [Decidable c] {a : SvmStep α} {e : UI
 
 end Step
 
+/-- `pubkeyCopy dst src`'s result: the 32 bytes at `src` written at `dst`, a word at a time, in its order. -/
+def keyCopy (s : SvmState) (dst src : Ptr) : SvmState :=
+  let s1 := s.writeU64 dst (s.readU64 src)
+  let s2 := s1.writeU64 (dst + 8) (s1.readU64 (src + 8))
+  let s3 := s2.writeU64 (dst + 16) (s2.readU64 (src + 16))
+  s3.writeU64 (dst + 24) (s3.readU64 (src + 24))
+
+@[simp] theorem pubkeyCopy_run (dst src : Ptr) (s : SvmState) : pubkeyCopy dst src s = .ok () (keyCopy s dst src) := rfl
+
 /-- The stepping lemmas, the account layout's offsets, and the boolean tests as propositions: a chain of
 loads, checks and stores becomes nested `if`s over the input's bytes. -/
 macro "run_simp" " at " h:ident : tactic => `(tactic| simp only [require_bind, require_run, pubkeyEq_bind,
-  pubkeyEq_run, nextCursor_bind, skipAccounts_bind, checkedAdd64_bind, load8_bind, load16_bind, load64_bind, store8_bind, store16_bind, store64_bind, store64_run,
-  log64_bind, log64_run, bind_bind', pure_bind', decide_eq_true_eq, beq_iff_eq, bne_iff_ne, ne_eq,
+  pubkeyEq_run, pubkeyCopy_run, nextCursor_bind, skipAccounts_bind, checkedAdd64_bind, load8_bind, load16_bind, load64_bind, store8_bind, store16_bind, store64_bind, store64_run,
+  log64_bind, log64_run, bind_bind', pure_bind', pure_apply, decide_eq_true_eq, beq_iff_eq, bne_iff_ne, ne_eq,
   ABI.accOwnerOffset, ABI.accDataLenOffset, ABI.accDataOffset, ABI.accIsWritableOffset, ABI.accKeyOffset,
   ABI.accIsSignerOffset, UInt64.add_zero, SvmState.readU8] at $h:ident)
 
@@ -164,5 +173,22 @@ def ixAt (s : SvmState) : Ptr := acc s (nAcc s).toNat
 def opOf (s : SvmState) : UInt8 := s.readU8 (ixAt s + 8)
 /-- The program's own id, after the instruction data. -/
 def progIdOf (s : SvmState) : Ptr := ixAt s + 8 + s.readU64 (ixAt s)
+
+/-- From a successful run of the entrypoint (`h`) whose instruction byte is known (`hop : opOf s = k`): the
+instruction data is not empty (`hlen`), the number of accounts is the one instruction `k` takes (`hn`), and
+`h` becomes the successful run of instruction `k`'s function, on the input walk's first account, the
+program id, and the instruction data. -/
+macro "entry_intro " h:ident hop:ident st:ident hlen:ident hn:ident : tactic => `(tactic| (
+  unfold Launchpad.entrypoint Input.parseIxOnly Input.numAccounts Input.firstAccount loadU8 at $h:ident
+  have hop' : SvmState.readU8 $st:ident (Spec.skipV $st:ident (17179869184 + 8) (SvmState.readU64 $st:ident 17179869184).toNat + 8) =
+    _ := $hop:ident
+  set_option simprocs false in simp only [bind_bind', load64_bind, load8_bind, skipAccounts_bind, pure_bind',
+    require_bind, UInt64.add_zero] at $h:ident
+  generalize SvmState.readU8 $st:ident (Spec.skipV $st:ident (17179869184 + 8) (SvmState.readU64 $st:ident 17179869184).toNat + 8) = b
+    at $h:ident hop'
+  subst hop'
+  simp (config := { decide := true }) only [ite_false, ite_true, require_bind, ite_err_ok, beq_iff_eq,
+    decide_eq_true_eq] at $h:ident
+  obtain ⟨$hlen:ident, $hn:ident, $h:ident⟩ := $h:ident))
 
 end LaunchpadProofs
