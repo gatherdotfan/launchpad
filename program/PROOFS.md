@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 4 of 15: Graduate, UpdateParams, SetRole, SetLeanPool (`entrypoint_…`) |
+| Layer 2 per instruction (15) | 5 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep (`entrypoint_…`) |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -74,6 +74,16 @@ writes in the order the program makes them, and the event). `entrypoint_graduate
 (`acc s k`): nothing is chosen, so the theorem cannot hold vacuously. Proof method: unfold to the
 primitives, `run_simp` turns the chain into nested `if … then … else err`, `ite_err_ok` turns "it
 succeeded" into the conjunction of the conditions and the final state.
+
+## Layer 2: instructions that call the token program
+
+`LaunchpadProofs/Sweep.lean` is the template. A call's effect is an `Xfer` (balances moved by exactly the
+amount, nothing else above the stack changed; "no call" is an `Xfer` of 0, so a branch that skips a call
+has the same shape). `LaunchpadProofs/Layout.lean` derives from `Spec.InputLaidOut` that the walk's
+non-duplicate accounts lie above the stack and 10,336 bytes apart in order, which keeps every record word
+apart from every balance. Assumptions are named in each theorem: SPL Token's `TransferChecked`
+(`Kit.TransferCheckedSpec`), Agave's signer rule (`Kit.AgaveSigners`, for the signer part only), the
+input as laid out (`Spec.InputLaidOut`), and the loader's stack (`0x200001000`).
 
 ## L3.1: how lean-svm compiles functions (surveyed from lean-svm's compiler)
 
