@@ -62,7 +62,7 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
 | Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
-| Layer 2 per instruction (15) | 6 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim (`entrypoint_…`) |
+| Layer 2 per instruction (15) | 7 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy (`entrypoint_…`) |
 | Protocol invariants | |
 
 ## Layer 2: the form of a theorem
@@ -84,6 +84,19 @@ non-duplicate accounts lie above the stack and 10,336 bytes apart in order, whic
 apart from every balance. Assumptions are named in each theorem: SPL Token's `TransferChecked`
 (`Kit.TransferCheckedSpec`), Agave's signer rule (`Kit.AgaveSigners`, for the signer part only), the
 input as laid out (`Spec.InputLaidOut`), and the loader's stack (`0x200001000`).
+
+## Layer 2: the curve buy
+
+`LaunchpadProofs/Buy.lean`. `curveBuy_ok` is about the buy shared by Buy and Launch's creator buy: from any
+state that agrees with the starting one above its stack (`StackOnly`), a successful buy is `Bought`: the
+curve was open; the amounts are exactly Layer 1's (`BuyMath` is `curveBuyStep_ok`'s conclusion, `SplitMath`
+is `feeSplit_ok`'s); the user's wSOL paid `net + fee` into the SOL vault and the token vault paid `out` to
+the user; the reserves, the four fee ledgers and the volume moved by exactly those amounts; the phase became
+"complete" exactly when the curve sold out; nothing else above the stack changed; and the token vault paid
+only on a call signed for the pool's authority. `entrypoint_buy` lifts it to the entrypoint for the walk's
+accounts. One more assumption than Sweep's: Token-2022's `TransferChecked` behaves as specified for mints
+with some property `P` of their own data (`MintLocal`, e.g. "no transfer-fee or transfer-hook extension"),
+and the launch's mint has it.
 
 ## L3.1: how lean-svm compiles functions (surveyed from lean-svm's compiler)
 
