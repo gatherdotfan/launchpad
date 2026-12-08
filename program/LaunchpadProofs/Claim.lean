@@ -104,11 +104,11 @@ theorem claim_ok {progId creator pool auth mint vb dest tp cfg : Ptr} {s s' : Sv
     Launchpad.offAuth, Launchpad.offMintB, Launchpad.offVaultB, offCreator, offCreatorOwed, Launchpad.offBump,
     UInt64.add_zero, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
   obtain ⟨n0, n1, n2, n3, n4, n5, n6, n7, sg, pw, po, pl, pm, cw, co, cl, cm, ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩, ra, rm, rv,
-    rc, ⟨⟨⟨q0, q1⟩, q2⟩, q3⟩, dl, ⟨⟨⟨m0, m1⟩, m2⟩, m3⟩, dow, hown, h⟩ := h
+    rc, ⟨⟨⟨q0, q1⟩, q2⟩, q3⟩, dl, ⟨⟨⟨m0, m1⟩, m2⟩, m3⟩, di, dow, hown, h⟩ := h
   simp only [beq_iff_eq] at k0 k1 k2 k3 q0 q1 q2 q3 m0 m1 m2 m3
   have hkey : key s (tp + 8) = tokenProgramKey := by simp only [key, tokenProgramKey, k0, k1, k2, k3]
   have hw : WsolAccount s dest :=
-    ⟨by simp only [key, tokenProgramKey, q0, q1, q2, q3], dl, by simp only [key, m0, m1, m2, m3]⟩
+    ⟨by simp only [key, tokenProgramKey, q0, q1, q2, q3], dl, by simp only [key, wsolKey, m0, m1, m2, m3], di⟩
   have nd : ∀ a ∈ [creator, pool, auth, mint, vb, dest, tp, cfg], s.readU8 a = 0xFF := by
     intro a ha
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at ha

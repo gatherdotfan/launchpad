@@ -26,6 +26,7 @@ const ATA: Address = address!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const SYSTEM: Address = address!("11111111111111111111111111111111");
 const WSOL: Address = address!("So11111111111111111111111111111111111111112");
 const LOADER3: Address = address!("BPFLoaderUpgradeab1e11111111111111111111111");
+const INCINERATOR: Address = address!("1nc1nerator11111111111111111111111111111111");
 
 const SUPPLY: u64 = 1_000_000_000_000_000;
 const CURVE_TOKENS: u64 = 800_000_000_000_000;
@@ -80,16 +81,15 @@ fn swap_out(res_in: u64, res_out: u64, amount_in: u64, fee: u64) -> u64 {
     let after = amount_in as u128 * (10000 - fee) as u128 / 10000;
     (after * res_out as u128 / (res_in as u128 + after)) as u64
 }
-fn isqrt(x: u64) -> u64 {
-    if x <= 1 { return x; }
-    let mut y = (x as f64).sqrt() as u64;
-    while y as u128 * y as u128 > x as u128 { y -= 1; }
-    while (y + 1) as u128 * (y + 1) as u128 <= x as u128 { y += 1; }
-    y
+fn isqrt(x: u128) -> u64 {
+    if x <= 1 { return x as u64; }
+    let mut y = (x as f64).sqrt() as u128;
+    while y * y > x { y -= 1; }
+    while (y + 1) * (y + 1) <= x { y += 1; }
+    y as u64
 }
-fn first_shares(a: u64, b: u64) -> u64 {
-    match a.checked_mul(b) { Some(p) => isqrt(p), None => isqrt(a) * isqrt(b) }
-}
+/// ⌊√(a·b)⌋, exactly (the product in 128 bits)
+fn first_shares(a: u64, b: u64) -> u64 { isqrt(a as u128 * b as u128) }
 
 // ---------------------------------------------------------------- checks
 
@@ -470,6 +470,20 @@ fn main() {
         let ix = init_config_ix(&c, &p, &stranger.pubkey(), p.config_bump);
         c.send(&[transfer_ix(&stranger.pubkey(), &p.config, rent), ix], &[&stranger])
     }, 8);
+    {
+        // a Config that is a keypair signing the transaction, not the PDA: the System calls would accept its
+        // signature, so the program refuses a signing Config
+        let kc = Keypair::new();
+        let mut ix = init_config_ix(&c, &p, &p.admin.pubkey(), p.config_bump);
+        ix.accounts[1] = AccountMeta::new(kc.pubkey(), true);
+        t.refused("InitConfig of a Config that signs (not the PDA)", c.send(&[transfer_ix(&p.admin.pubkey(), &kc.pubkey(), rent), ix], &[&p.admin, &kc]));
+        // a LEAN mint with a freeze authority (OpenPool would refuse its pool)
+        let fl = Address::new_unique();
+        c.mint_at(fl, TOKEN_2022, 6, &lean_auth, Some(&lean_auth), &[metadata_pointer_ix(&fl)], 10_000_000);
+        let mut ix = init_config_ix(&c, &p, &p.admin.pubkey(), p.config_bump);
+        ix.accounts[7] = AccountMeta::new_readonly(fl, false);
+        t.custom("InitConfig of a LEAN mint with a freeze authority", c.send(&[transfer_ix(&p.admin.pubkey(), &p.config, rent), ix], &[&p.admin]), 11);
+    }
     let r = { let ix = init_config_ix(&c, &p, &p.admin.pubkey(), p.config_bump); c.send(&[transfer_ix(&p.admin.pubkey(), &p.config, rent), ix], &[&p.admin]) };
     t.check("InitConfig by the upgrade authority", r.is_ok(), format!("{r:?}"));
     t.check("Config: owned by the program, its defaults", c.svm.get_account(&p.config).map(|a| a.owner) == Some(c.program)
@@ -507,6 +521,9 @@ fn main() {
     let r = set_lean(&mut c);
     t.check("SetLeanPool", r.is_ok() && c.data(&p.config)[144..176] == *lean_pool.key.as_ref(), format!("{r:?}"));
     t.custom("SetLeanPool a second time", set_lean(&mut c), 13);
+    let set_role = |c: &mut Chain, what: u8, target: &Address| c.send(&[Instruction { program_id: c.program, accounts: vec![AccountMeta::new_readonly(p.admin.pubkey(), true), AccountMeta::new(p.config, false), AccountMeta::new_readonly(*target, false)], data: vec![2, what] }], &[&p.admin]);
+    t.refused("SetRole: the LEAN pool as keeper (BuybackAndBurn could never run)", set_role(&mut c, 0, &lean_pool.key));
+    t.refused("SetRole: the buyback vault as treasury (Sweep could never run)", set_role(&mut c, 2, &p.buyback_vault));
 
     // ---------------------------------------------------------------- a launch
     println!("Launch");
@@ -684,8 +701,23 @@ fn main() {
         let mine = c.balance(&Chain::ata_of(&lp.pubkey(), &TOKEN, &pool.lp_mint));
         t.check("Deposit into a graduated pool", r.is_ok() && mine > 0 && c.u64_at(&pool.key, SHARES) == s + mine, format!("{r:?}"));
         t.refused("Withdraw more than one's own (into the locked shares)", { let ix = liquidity_ix(&c, &pool, &lp.pubkey(), 10, mine + 1, 0, 0); c.send(&[ix], &[lp]) });
-        let r = { let ix = liquidity_ix(&c, &pool, &lp.pubkey(), 10, mine, 0, 0); c.send(&[ix], &[lp]) };
-        t.check("Withdraw one's own shares", r.is_ok() && c.u64_at(&pool.key, SHARES) == s, format!("{r:?}"));
+        {
+            // shares sent to the incinerator to be burnt: the token programs let anyone burn them, but no one
+            // may redeem them through Withdraw
+            let burnt = 1_000;
+            let inc = c.ata(TOKEN, &pool.lp_mint, &INCINERATOR);
+            let ix = Instruction { program_id: TOKEN, accounts: vec![AccountMeta::new(Chain::ata_of(&lp.pubkey(), &TOKEN, &pool.lp_mint), false), AccountMeta::new(inc, false), AccountMeta::new_readonly(lp.pubkey(), true)],
+                data: { let mut d = vec![3u8]; d.extend_from_slice(&(burnt as u64).to_le_bytes()); d } };
+            c.send(&[ix], &[lp]).unwrap();
+            let thief = c.user(SOL);
+            c.wrap(&thief, 0);
+            c.ata(TOKEN_2022, &pool.mint, &thief.pubkey());
+            let mut ix = liquidity_ix(&c, &pool, &thief.pubkey(), 10, burnt, 0, 0);
+            ix.accounts[10] = AccountMeta::new(inc, false);
+            t.refused("Withdraw of shares sent to the incinerator, by someone else", c.send(&[ix], &[&thief]));
+            let r = { let ix = liquidity_ix(&c, &pool, &lp.pubkey(), 10, mine - burnt, 0, 0); c.send(&[ix], &[lp]) };
+            t.check("Withdraw one's own shares", r.is_ok() && c.u64_at(&pool.key, SHARES) == s + burnt, format!("{r:?}"));
+        }
         t.check("SOL vault = reserve + ledgers", solvent(&c, &pool), "");
     }
 
@@ -757,6 +789,17 @@ fn main() {
         t.custom("OpenPool of a pair that isn't against SOL", { let ix = open_pool_ix(&c, &p, &np2, &other_b); c.send(&[ix], &[&nk]) }, 10);
         let r = { let ix = open_pool_ix(&c, &p, &np, &WSOL); c.send(&[ix], &[&nk]) };
         t.check("OpenPool of a plain token against SOL: no creator fee", r.is_ok() && c.u16_at(&np.key, 272) == 0 && c.u16_at(&np.key, 270) == 5, format!("{r:?}"));
+        // both sides on SPL Token: the two token-program accounts are one, the second a duplicate of the first
+        let u = c.user(20 * SOL);
+        let ua = c.ata(TOKEN, &usdc, &u.pubkey());
+        c.mint_to(TOKEN, &usdc, &ua, 1_000_000 * 1_000_000);
+        c.wrap(&u, 10 * SOL);
+        c.ata(TOKEN, &np.lp_mint, &u.pubkey());
+        let r = { let ix = liquidity_ix(&c, &np, &u.pubkey(), 9, 100_000 * 1_000_000, SOL, 0); c.send(&[ix], &[&u]) };
+        t.check("a first deposit into it", r.is_ok() && c.u64_at(&np.key, SHARES) == first_shares(100_000 * 1_000_000, SOL), format!("{r:?}"));
+        let a0 = c.balance(&ua);
+        let r = { let ix = swap_ix(&c, &np, &u.pubkey(), true, SOL / 10, 1); c.send(&[ix], &[&u]) };
+        t.check("a swap in it, SOL for the SPL Token side", r.is_ok() && c.balance(&ua) > a0, format!("{r:?}"));
     }
 
     // ---------------------------------------------------------------- a random run

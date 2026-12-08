@@ -468,11 +468,54 @@ theorem swapOut_ok {t : Trade} {A B amt minOut feeBps creatorBps : UInt64} {lp :
     rwa [bA, bP, ← hbump] at this
 
 
+/-- `tokenProgramAt`: the account at `acc` if it is not a duplicate (and SPL Token or Token-2022), else the
+account its marker names (`a1` for marker `i1`, `a2` for `i2`). It changes nothing. -/
+theorem tokenProgramAt_ok {acc a1 a2 r : Ptr} {i1 i2 : UInt8} {s s' : SvmState}
+    (h : tokenProgramAt acc i1 a1 i2 a2 s = .ok r s') :
+    s' = s ∧ ((s.readU8 acc = 0xFF ∧ r = acc ∧
+        (key s (acc + 8) = tokenProgramKey ∨ key s (acc + 8) = token2022Key)) ∨
+      (s.readU8 acc ≠ 0xFF ∧ s.readU8 acc = i1 ∧ r = a1) ∨
+      (s.readU8 acc ≠ 0xFF ∧ s.readU8 acc ≠ i1 ∧ s.readU8 acc = i2 ∧ r = a2)) := by
+  unfold tokenProgramAt checkTokenOr2022Prog AccountView.keyPtr loadU64 at h
+  run_simp at h
+  have hr : s.readU8 acc = s.mem acc := rfl
+  by_cases e1 : s.mem acc = ABI.nonDupMarker
+  · simp only [e1, ↓reduceIte] at h
+    run_simp at h
+    simp only [ite_err_ok, SvmStep.ok.injEq, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨hk, rfl, rfl⟩ := h
+    refine ⟨rfl, Or.inl ⟨by rw [hr]; exact e1, rfl, ?_⟩⟩
+    rcases hk with ⟨⟨⟨j0, j1⟩, j2⟩, j3⟩ | ⟨⟨⟨j0, j1⟩, j2⟩, j3⟩
+    · left; simp only [key, tokenProgramKey, j0, j1, j2, j3]
+    · right; simp only [key, token2022Key, j0, j1, j2, j3]
+  · simp only [e1, ↓reduceIte] at h
+    by_cases e2 : s.mem acc = i1
+    · simp only [e2, ↓reduceIte] at h
+      run_simp at h
+      simp only [SvmStep.ok.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact ⟨rfl, Or.inr (Or.inl ⟨by rw [hr]; exact e1, by rw [hr]; exact e2, rfl⟩)⟩
+    · simp only [e2, ↓reduceIte] at h
+      run_simp at h
+      simp only [ite_err_ok, SvmStep.ok.injEq, beq_iff_eq] at h
+      obtain ⟨e3, rfl, rfl⟩ := h
+      exact ⟨rfl, Or.inr (Or.inr ⟨by rw [hr]; exact e1, by rw [hr]; exact e2, by rw [hr]; exact e3, rfl⟩)⟩
+
+/-- Swap's accounts: a curve trade's walk, except that the last slot (side B's token program, SPL Token) may be
+a duplicate of account 9 (side A's token program), which it then is. -/
+def walkSwap (s : SvmState) (user : Ptr) : Trade :=
+  let t := walkTrade s user
+  { t with tokenProg := if s.readU8 t.tokenProg = 0xFF then t.tokenProg else t.tok22 }
+
 /-- What Swap checks of its eleven accounts (in a curve trade's positions: side A's token program where
-Token-2022 is, side B's where SPL Token is) and of the pool. -/
+Token-2022 is, side B's where SPL Token is) and of the pool. The first ten are no duplicates; the eleventh
+slot is either a fresh account, which is side B's program, or the duplicate marker 9, and side B's program is
+then account 9 (a pool whose two sides are on SPL Token). -/
 structure SwapOk (s : SvmState) (progId : Ptr) (t : Trade) : Prop where
-  nonDup : ∀ a ∈ [t.user, t.pool, t.auth, t.mint, t.wsolMint, t.vaultA, t.vaultB, t.userA, t.userB, t.tok22,
-    t.tokenProg], s.readU8 a = 0xFF
+  nonDup : ∀ a ∈ [t.user, t.pool, t.auth, t.mint, t.wsolMint, t.vaultA, t.vaultB, t.userA, t.userB, t.tok22],
+    s.readU8 a = 0xFF
+  slotB : (s.readU8 (Spec.nextAcc s t.tok22) = 0xFF ∧ t.tokenProg = Spec.nextAcc s t.tok22) ∨
+    (s.readU8 (Spec.nextAcc s t.tok22) = 9 ∧ t.tokenProg = t.tok22)
   signed : s.readU8 (t.user + 1) ≠ 0
   progA : key s (t.tok22 + 8) = tokenProgramKey ∨ key s (t.tok22 + 8) = token2022Key
   progB : key s (t.tokenProg + 8) = tokenProgramKey
@@ -484,17 +527,16 @@ structure SwapOk (s : SvmState) (progId : Ptr) (t : Trade) : Prop where
   vaultBRec : key s (t.pool + 88 + 112) = key s (t.vaultB + 8)
   amm : s.readU8 (t.pool + 88 + 257) = phaseAmm
 
-/-- `tradeLayout_of`, from the eleven accounts' being no duplicates alone. -/
-theorem tradeLayout_nd {s : SvmState} (hP' : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
+/-- Swap's layout, from its first ten accounts' being no duplicates alone. -/
+theorem swapLayout {s : SvmState} (hP' : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
     (hn' : (nAcc s).toNat = 11)
-    (nd : ∀ a ∈ [(walkTrade s 0x400000008).user, (walkTrade s 0x400000008).pool,
-      (walkTrade s 0x400000008).auth, (walkTrade s 0x400000008).mint, (walkTrade s 0x400000008).wsolMint,
-      (walkTrade s 0x400000008).vaultA, (walkTrade s 0x400000008).vaultB, (walkTrade s 0x400000008).userA,
-      (walkTrade s 0x400000008).userB, (walkTrade s 0x400000008).tok22, (walkTrade s 0x400000008).tokenProg],
-      s.readU8 a = 0xFF) :
-    TradeLayout s (walkTrade s 0x400000008) := by
-  simp only [walkTrade, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at nd
-  obtain ⟨d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10⟩ := nd
+    (nd : ∀ a ∈ [(walkSwap s 0x400000008).user, (walkSwap s 0x400000008).pool,
+      (walkSwap s 0x400000008).auth, (walkSwap s 0x400000008).mint, (walkSwap s 0x400000008).wsolMint,
+      (walkSwap s 0x400000008).vaultA, (walkSwap s 0x400000008).vaultB, (walkSwap s 0x400000008).userA,
+      (walkSwap s 0x400000008).userB, (walkSwap s 0x400000008).tok22], s.readU8 a = 0xFF) :
+    TradeLayout s (walkSwap s 0x400000008) := by
+  simp only [walkSwap, walkTrade, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at nd
+  obtain ⟨d0, d1, d2, d3, d4, d5, d6, d7, d8, d9⟩ := nd
   have g := fun i (hi : i < 10) (hd : s.readU8 (acc s i) = 0xFF) =>
     acc_spaced hP' (i := i) (j := i + 1) (by omega) (by omega) hd
   have r0 := acc_inRegion hP' (k := 0) (by omega)
@@ -502,10 +544,22 @@ theorem tradeLayout_nd {s : SvmState} (hP' : Spec.InputLaidOut s) (hsp : s.stack
   have len := fun k (hk : k < 11) (hd : s.readU8 (acc s k) = 0xFF) =>
     (hP'.2 k (by unfold nAcc at hn'; omega)).2 (by unfold nAcc at hn'; omega) hd
   have gap := (acc_next hP' (k := 3) (by omega)).2 d3
+  have g9 := g 9 (by omega) d9
   unfold Spec.InRegion at r0 r10
+  have hB : (walkSwap s 0x400000008).tok22.toNat ≤ (walkSwap s 0x400000008).tokenProg.toNat ∧
+      (walkSwap s 0x400000008).tokenProg.toNat + 2 ^ 24 < 2 ^ 64 := by
+    have e : (walkSwap s 0x400000008).tokenProg =
+        if s.readU8 (acc s 10) = 0xFF then acc s 10 else acc s 9 := rfl
+    have e9 : (walkSwap s 0x400000008).tok22 = acc s 9 := rfl
+    have := r10.2
+    change _ + 10336 ≤ (acc s 10).toNat at g9
+    rw [e, e9]
+    split
+    · exact ⟨by omega, by omega⟩
+    · exact ⟨Nat.le_refl _, by omega⟩
   exact ⟨by rw [hsp]; simp; exact Nat.le_trans (by decide) r0.1, g 0 (by omega) d0, g 1 (by omega) d1,
     g 2 (by omega) d2, gap, g 4 (by omega) d4, g 5 (by omega) d5, g 6 (by omega) d6, g 7 (by omega) d7,
-    g 8 (by omega) d8, g 9 (by omega) d9, r10.2,
+    g 8 (by omega) d8, hB.1, hB.2,
     UInt64.le_iff_toNat_le.mpr (by have := len 5 (by omega) d5; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 6 (by omega) d6; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 7 (by omega) d7; simp only [UInt64.reduceToNat]; exact this),
@@ -517,27 +571,27 @@ set_option maxHeartbeats 4000000 in
 fee and fee shares as they were. A Token-2022 side A is assumed to behave as specified for the mints with `P`. -/
 theorem swap_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
     (hsp : 1200 ≤ s.stackSp.toNat)
-    (hL : (∀ a ∈ [(walkTrade s a0).user, (walkTrade s a0).pool, (walkTrade s a0).auth, (walkTrade s a0).mint,
-      (walkTrade s a0).wsolMint, (walkTrade s a0).vaultA, (walkTrade s a0).vaultB, (walkTrade s a0).userA,
-      (walkTrade s a0).userB, (walkTrade s a0).tok22, (walkTrade s a0).tokenProg], s.readU8 a = 0xFF) →
-      TradeLayout s (walkTrade s a0))
+    (hL : (∀ a ∈ [(walkSwap s a0).user, (walkSwap s a0).pool, (walkSwap s a0).auth, (walkSwap s a0).mint,
+      (walkSwap s a0).wsolMint, (walkSwap s a0).vaultA, (walkSwap s a0).vaultB, (walkSwap s a0).userA,
+      (walkSwap s a0).userB, (walkSwap s a0).tok22], s.readU8 a = 0xFF) →
+      TradeLayout s (walkSwap s a0))
     (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hP : MintLocal P s (walkTrade s a0).mint)
+    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hP : MintLocal P s (walkSwap s a0).mint)
     (h : Launchpad.swap a0 progId ixPtr ixLen s = .ok u s') :
-    18 ≤ ixLen ∧ SwapOk s progId (walkTrade s a0) ∧ 0 < s.readU64 (ixPtr + 2) ∧
-    ((s.readU8 (ixPtr + 1) = 1 ∧ ∃ fee cr bb tr out nB nA, SwapInDone s s' (walkTrade s a0)
-        (s.readU64 ((walkTrade s a0).pool + 88 + 208)) (s.readU64 ((walkTrade s a0).pool + 88 + 216))
+    18 ≤ ixLen ∧ SwapOk s progId (walkSwap s a0) ∧ 0 < s.readU64 (ixPtr + 2) ∧
+    ((s.readU8 (ixPtr + 1) = 1 ∧ ∃ fee cr bb tr out nB nA, SwapInDone s s' (walkSwap s a0)
+        (s.readU64 ((walkSwap s a0).pool + 88 + 208)) (s.readU64 ((walkSwap s a0).pool + 88 + 216))
         (s.readU64 (ixPtr + 2)) (s.readU64 (ixPtr + 10))
-        ((s.readU16 ((walkTrade s a0).pool + 88 + 270)).toUInt64 +
-          (s.readU16 ((walkTrade s a0).pool + 88 + 272)).toUInt64)
-        (s.readU16 ((walkTrade s a0).pool + 88 + 272)).toUInt64 (s.readU16 ((walkTrade s a0).pool + 88 + 12))
+        ((s.readU16 ((walkSwap s a0).pool + 88 + 270)).toUInt64 +
+          (s.readU16 ((walkSwap s a0).pool + 88 + 272)).toUInt64)
+        (s.readU16 ((walkSwap s a0).pool + 88 + 272)).toUInt64 (s.readU16 ((walkSwap s a0).pool + 88 + 12))
         fee cr bb tr out nB nA) ∨
-     (s.readU8 (ixPtr + 1) = 0 ∧ ∃ gross nA nB fee cr bb tr, SwapOutDone s s' (walkTrade s a0)
-        (s.readU64 ((walkTrade s a0).pool + 88 + 208)) (s.readU64 ((walkTrade s a0).pool + 88 + 216))
+     (s.readU8 (ixPtr + 1) = 0 ∧ ∃ gross nA nB fee cr bb tr, SwapOutDone s s' (walkSwap s a0)
+        (s.readU64 ((walkSwap s a0).pool + 88 + 208)) (s.readU64 ((walkSwap s a0).pool + 88 + 216))
         (s.readU64 (ixPtr + 2)) (s.readU64 (ixPtr + 10))
-        ((s.readU16 ((walkTrade s a0).pool + 88 + 270)).toUInt64 +
-          (s.readU16 ((walkTrade s a0).pool + 88 + 272)).toUInt64)
-        (s.readU16 ((walkTrade s a0).pool + 88 + 272)).toUInt64 (s.readU16 ((walkTrade s a0).pool + 88 + 12))
+        ((s.readU16 ((walkSwap s a0).pool + 88 + 270)).toUInt64 +
+          (s.readU16 ((walkSwap s a0).pool + 88 + 272)).toUInt64)
+        (s.readU16 ((walkSwap s a0).pool + 88 + 272)).toUInt64 (s.readU16 ((walkSwap s a0).pool + 88 + 12))
         gross nA nB fee cr bb tr)) := by
   unfold Launchpad.swap nextDistinct AccountView.requireNonDup Launchpad.checkPool checkTokenOr2022Prog
     checkTokenProg requireRecorded AccountView.isWritable AccountView.isSigner AccountView.ownerPtr
@@ -547,42 +601,66 @@ theorem swap_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : 
     Launchpad.offMintA, Launchpad.offMintB, Launchpad.offVaultA, Launchpad.offVaultB, UInt64.add_zero,
     Bool.and_eq_true, Bool.or_eq_true, offPhase, phaseAmm, Launchpad.offResA, Launchpad.offResB, Launchpad.offDecA,
     Launchpad.offFee, offAmmCreator, offAmmProtocol, Launchpad.offBump] at h
-  obtain ⟨hlen, n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, sg, pa, ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩, pw, po, pl, pm,
-    ra, rm, rw, rva, rvb, ph, ⟨hg, hdir⟩, h⟩ := h
-  simp only [beq_iff_eq] at k0 k1 k2 k3
+  obtain ⟨hlen, n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, h⟩ := h
+  obtain ⟨r, s1, h1, k⟩ := bind_ok h
+  obtain ⟨e1, hr⟩ := tokenProgramAt_ok h1
+  subst s1
   have ew : walkTrade s a0 = ⟨a0, (Spec.nextAcc s a0), (Spec.nextAcc s (Spec.nextAcc s a0)), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))))⟩ := rfl
-  have hkB : key s ((walkTrade s a0).tokenProg + 8) = tokenProgramKey := by
-    rw [ew]; simp only [key, tokenProgramKey, k0, k1, k2, k3]
-  have hkA : key s ((walkTrade s a0).tok22 + 8) = tokenProgramKey ∨
-      key s ((walkTrade s a0).tok22 + 8) = token2022Key := by
+  have er : r = (walkSwap s a0).tokenProg := by
+    simp only [walkSwap, ew]
+    rcases hr with ⟨m, rfl, -⟩ | ⟨m, -, rfl⟩ | ⟨m, -, -, rfl⟩
+    · rw [if_pos m]
+    · rw [if_neg m]
+    · rw [if_neg m]
+  have slot : (s.readU8 (Spec.nextAcc s (walkSwap s a0).tok22) = 0xFF ∧
+        (walkSwap s a0).tokenProg = Spec.nextAcc s (walkSwap s a0).tok22) ∨
+      (s.readU8 (Spec.nextAcc s (walkSwap s a0).tok22) = 9 ∧ (walkSwap s a0).tokenProg = (walkSwap s a0).tok22) := by
+    simp only [walkSwap, ew]
+    rcases hr with ⟨m, -, -⟩ | ⟨m, m9, -⟩ | ⟨m, -, m9, -⟩
+    · exact Or.inl ⟨m, if_pos m⟩
+    · exact Or.inr ⟨m9, if_neg m⟩
+    · exact Or.inr ⟨m9, if_neg m⟩
+  subst er
+  run_simp at k
+  simp only [ite_err_ok, ABI.nonDupMarker, Launchpad.offMagic, Launchpad.offAuth,
+    Launchpad.offMintA, Launchpad.offMintB, Launchpad.offVaultA, Launchpad.offVaultB, UInt64.add_zero,
+    Bool.and_eq_true, Bool.or_eq_true, offPhase, phaseAmm, Launchpad.offResA, Launchpad.offResB, Launchpad.offDecA,
+    Launchpad.offFee, offAmmCreator, offAmmProtocol, Launchpad.offBump] at k
+  obtain ⟨sg, pa, ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩, pw, po, pl, pm, ra, rm, rw, rva, rvb, ph, ⟨hg, hdir⟩, h⟩ := k
+  simp only [beq_iff_eq] at k0 k1 k2 k3
+  have hkB : key s ((walkSwap s a0).tokenProg + 8) = tokenProgramKey := by
+    simp only [key, tokenProgramKey, k0, k1, k2, k3]
+  have hkA : key s ((walkSwap s a0).tok22 + 8) = tokenProgramKey ∨
+      key s ((walkSwap s a0).tok22 + 8) = token2022Key := by
     rcases pa with ⟨⟨⟨j0, j1⟩, j2⟩, j3⟩ | ⟨⟨⟨j0, j1⟩, j2⟩, j3⟩ <;> simp only [beq_iff_eq] at j0 j1 j2 j3
-    · left; rw [ew]; simp only [key, tokenProgramKey, j0, j1, j2, j3]
-    · right; rw [ew]; simp only [key, token2022Key, j0, j1, j2, j3]
-  have nd : ∀ a ∈ [(walkTrade s a0).user, (walkTrade s a0).pool, (walkTrade s a0).auth, (walkTrade s a0).mint,
-      (walkTrade s a0).wsolMint, (walkTrade s a0).vaultA, (walkTrade s a0).vaultB, (walkTrade s a0).userA,
-      (walkTrade s a0).userB, (walkTrade s a0).tok22, (walkTrade s a0).tokenProg], s.readU8 a = 0xFF := by
+    · left; simp only [walkSwap, ew, key, tokenProgramKey, j0, j1, j2, j3]
+    · right; simp only [walkSwap, ew, key, token2022Key, j0, j1, j2, j3]
+  have nd : ∀ a ∈ [(walkSwap s a0).user, (walkSwap s a0).pool, (walkSwap s a0).auth, (walkSwap s a0).mint,
+      (walkSwap s a0).wsolMint, (walkSwap s a0).vaultA, (walkSwap s a0).vaultB, (walkSwap s a0).userA,
+      (walkSwap s a0).userB, (walkSwap s a0).tok22], s.readU8 a = 0xFF := by
     intro a ha
-    simp only [walkTrade, List.mem_cons, List.mem_nil_iff, or_false] at ha
-    rcases ha with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-      (first | exact n0 | exact n1 | exact n2 | exact n3 | exact n4 | exact n5 | exact n6 | exact n7 | exact n8 | exact n9 | exact n10)
+    simp only [walkSwap, ew, List.mem_cons, List.mem_nil_iff, or_false] at ha
+    rcases ha with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+      (first | exact n0 | exact n1 | exact n2 | exact n3 | exact n4 | exact n5 | exact n6 | exact n7 | exact n8 | exact n9)
   have L := hL nd
   obtain ⟨Q, hTQ, hQ⟩ : ∃ Q : Mem → UInt64 → UInt64 → Prop,
-      TransferCheckedSpecFor Q s.cpiHandler (key s ((walkTrade s a0).tok22 + 8)) ∧
-      MintLocal Q s (walkTrade s a0).mint := by
+      TransferCheckedSpecFor Q s.cpiHandler (key s ((walkSwap s a0).tok22 + 8)) ∧
+      MintLocal Q s (walkSwap s a0).mint := by
     rcases hkA with e | e
     · exact ⟨fun _ _ _ => True, by rw [e]; exact hT, fun _ _ => trivial⟩
     · exact ⟨P, by rw [e]; exact hT22, hP⟩
-  have ok : SwapOk s progId (walkTrade s a0) := ⟨nd, sg, hkA, hkB, ⟨⟨po, pl, pm⟩, pw⟩, ra, rm, rw, rva, rvb, ph⟩
+  have ok : SwapOk s progId (walkSwap s a0) :=
+    ⟨nd, slot, sg, hkA, hkB, ⟨⟨po, pl, pm⟩, pw⟩, ra, rm, rw, rva, rvb, ph⟩
   refine ⟨UInt64.le_iff_toNat_le.mp (by simpa using hlen), ok, UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true hg), ?_⟩
   by_cases hd : s.mem (ixPtr + 1) = 1
   · simp only [hd, ↓reduceIte] at h
-    exact Or.inl ⟨hd, swapIn_ok (t := walkTrade s a0) (by omega) L hkB hT hTQ hQ rfl h⟩
+    exact Or.inl ⟨hd, swapIn_ok (t := walkSwap s a0) (by omega) L hkB hT hTQ hQ rfl h⟩
   · simp only [hd, ↓reduceIte] at h
     have h0 : s.mem (ixPtr + 1) = 0 := by
       have := UInt8.le_iff_toNat_le.mp (of_decide_eq_true hdir)
       have h1 : (s.mem (ixPtr + 1)).toNat ≠ 1 := fun e => hd (UInt8.toNat_inj.mp e)
       exact UInt8.toNat_inj.mp (by simp at this ⊢; omega)
-    exact Or.inr ⟨h0, swapOut_ok (t := walkTrade s a0) (by omega) L hkB hT hTQ hQ rfl h⟩
+    exact Or.inr ⟨h0, swapOut_ok (t := walkSwap s a0) (by omega) L hkB hT hTQ hQ rfl h⟩
 
 /-- The entrypoint: every successful run whose instruction is Swap (byte 11), under Buy's assumptions (the
 mint with `P` is side A's, account 3). -/
@@ -591,15 +669,15 @@ theorem entrypoint_swap {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UIn
     (hP : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
     (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
     (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hPm : MintLocal P s (acc s 3)) :
-    nAcc s = 11 ∧ 18 ≤ s.readU64 (ixAt s) ∧ SwapOk s (progIdOf s) (walkTrade s 0x400000008) ∧
+    nAcc s = 11 ∧ 18 ≤ s.readU64 (ixAt s) ∧ SwapOk s (progIdOf s) (walkSwap s 0x400000008) ∧
     0 < s.readU64 (ixAt s + 8 + 2) ∧
-    ((s.readU8 (ixAt s + 8 + 1) = 1 ∧ ∃ fee cr bb tr out nB nA, SwapInDone s s' (walkTrade s 0x400000008)
+    ((s.readU8 (ixAt s + 8 + 1) = 1 ∧ ∃ fee cr bb tr out nB nA, SwapInDone s s' (walkSwap s 0x400000008)
         (s.readU64 (acc s 1 + 88 + 208)) (s.readU64 (acc s 1 + 88 + 216))
         (s.readU64 (ixAt s + 8 + 2)) (s.readU64 (ixAt s + 8 + 10))
         ((s.readU16 (acc s 1 + 88 + 270)).toUInt64 + (s.readU16 (acc s 1 + 88 + 272)).toUInt64)
         (s.readU16 (acc s 1 + 88 + 272)).toUInt64 (s.readU16 (acc s 1 + 88 + 12))
         fee cr bb tr out nB nA) ∨
-     (s.readU8 (ixAt s + 8 + 1) = 0 ∧ ∃ gross nA nB fee cr bb tr, SwapOutDone s s' (walkTrade s 0x400000008)
+     (s.readU8 (ixAt s + 8 + 1) = 0 ∧ ∃ gross nA nB fee cr bb tr, SwapOutDone s s' (walkSwap s 0x400000008)
         (s.readU64 (acc s 1 + 88 + 208)) (s.readU64 (acc s 1 + 88 + 216))
         (s.readU64 (ixAt s + 8 + 2)) (s.readU64 (ixAt s + 8 + 10))
         ((s.readU16 (acc s 1 + 88 + 270)).toUInt64 + (s.readU16 (acc s 1 + 88 + 272)).toUInt64)
@@ -608,7 +686,7 @@ theorem entrypoint_swap {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UIn
   have hP' := hP
   entry_intro h hop s hlen hn
   have hn' : (nAcc s).toNat = 11 := by unfold nAcc; rw [hn]; rfl
-  obtain ⟨g0, g1, g2, g3⟩ := swap_ok (by rw [hsp]; decide) (tradeLayout_nd hP' hsp hn') hT hT22 hPm h
+  obtain ⟨g0, g1, g2, g3⟩ := swap_ok (by rw [hsp]; decide) (swapLayout hP' hsp hn') hT hT22 hPm h
   exact ⟨hn, g0, g1, g2, g3⟩
 
 end LaunchpadProofs

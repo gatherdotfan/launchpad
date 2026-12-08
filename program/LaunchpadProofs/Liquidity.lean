@@ -39,38 +39,6 @@ open LeanSVM LeanSVM.CPI Kit Launchpad LeanAmm
 
 set_option linter.unusedSimpArgs false
 
-/-- `tokenProgramAt`: the account at `acc` if it is not a duplicate (and SPL Token or Token-2022), else the
-account its marker names, of the two it may name. -/
-theorem tokenProgramAt_ok {acc a1 a2 r : Ptr} {i1 i2 : UInt8} {s s' : SvmState}
-    (h : tokenProgramAt acc i1 a1 i2 a2 s = .ok r s') :
-    s' = s ∧ ((s.readU8 acc = 0xFF ∧ r = acc ∧
-        (key s (acc + 8) = tokenProgramKey ∨ key s (acc + 8) = token2022Key)) ∨
-      (s.readU8 acc ≠ 0xFF ∧ s.readU8 acc = i1 ∧ r = a1) ∨
-      (s.readU8 acc ≠ 0xFF ∧ s.readU8 acc ≠ i1 ∧ s.readU8 acc = i2 ∧ r = a2)) := by
-  unfold tokenProgramAt checkTokenOr2022Prog AccountView.keyPtr loadU64 at h
-  run_simp at h
-  have hr : s.readU8 acc = s.mem acc := rfl
-  by_cases e1 : s.mem acc = ABI.nonDupMarker
-  · simp only [e1, ↓reduceIte] at h
-    run_simp at h
-    simp only [ite_err_ok, SvmStep.ok.injEq, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
-    obtain ⟨hk, rfl, rfl⟩ := h
-    refine ⟨rfl, Or.inl ⟨by rw [hr]; exact e1, rfl, ?_⟩⟩
-    rcases hk with ⟨⟨⟨j0, j1⟩, j2⟩, j3⟩ | ⟨⟨⟨j0, j1⟩, j2⟩, j3⟩
-    · left; simp only [key, tokenProgramKey, j0, j1, j2, j3]
-    · right; simp only [key, token2022Key, j0, j1, j2, j3]
-  · simp only [e1, ↓reduceIte] at h
-    by_cases e2 : s.mem acc = i1
-    · simp only [e2, ↓reduceIte] at h
-      run_simp at h
-      simp only [SvmStep.ok.injEq] at h
-      obtain ⟨rfl, rfl⟩ := h
-      exact ⟨rfl, Or.inr (Or.inl ⟨by rw [hr]; exact e1, by rw [hr]; exact e2, rfl⟩)⟩
-    · simp only [e2, ↓reduceIte] at h
-      run_simp at h
-      simp only [ite_err_ok, SvmStep.ok.injEq, beq_iff_eq] at h
-      obtain ⟨e3, rfl, rfl⟩ := h
-      exact ⟨rfl, Or.inr (Or.inr ⟨by rw [hr]; exact e1, by rw [hr]; exact e2, by rw [hr]; exact e3, rfl⟩)⟩
 
 /-- The liquidity accounts the walk gives, from the first (the user): the first twelve in order; side A's token
 program the 13th if it is not a duplicate, else SPL Token (the 12th); side B's the 14th if it is not a duplicate,
@@ -721,10 +689,11 @@ def WithdrawMath (shares resA resB supply minA minB outA outB newA newB newSuppl
   newB.toNat * supply.toNat ≥ resB.toNat * newSupply.toNat
 
 /-- The first deposit into an empty pool (no shares): both mints belong to the token programs given for them, are
-initialized, and have the decimals the pool recorded; the shares `firstShares maxA maxB` are more than the 1,000
-locked, and those less the locked ones at least the minimum; the maxima went in, those shares less the locked
-ones were minted, and the reserves and share count are the maxima and those shares. -/
-structure FirstDeposit (s s' : SvmState) (l : LeanAmm.Liquidity) (maxA maxB minShares : UInt64) : Prop where
+initialized, and have the decimals the pool recorded; mint A has no freeze authority; the shares `sh` are the
+integer square root of `maxA · maxB` (`sh² ≤ maxA · maxB < (sh + 1)²`), more than the 1,000 locked, and those less
+the locked ones at least the minimum; the maxima went in, those shares less the locked ones were minted, and the
+reserves and share count are the maxima and those shares. -/
+structure FirstDeposit (s s' : SvmState) (l : LeanAmm.Liquidity) (maxA maxB minShares sh : UInt64) : Prop where
   empty : s.readU64 (l.pool + 88 + 224) = 0
   decA : s.readU8 (l.mintA + 88 + 44) = s.readU8 (l.pool + 88 + 9)
   ownerA : key s (l.mintA + 40) = key s (l.progA + 8)
@@ -732,9 +701,11 @@ structure FirstDeposit (s s' : SvmState) (l : LeanAmm.Liquidity) (maxA maxB minS
   decB : s.readU8 (l.mintB + 88 + 44) = s.readU8 (l.pool + 88 + 10)
   ownerB : key s (l.mintB + 40) = key s (l.progB + 8)
   initB : s.readU8 (l.mintB + 88 + 45) = 1
-  above : 1000 < (firstShares maxA maxB).toNat
-  minOk : minShares.toNat ≤ (firstShares maxA maxB).toNat - 1000
-  moved : Deposited s s' l maxA maxB (firstShares maxA maxB - locked) maxA maxB (firstShares maxA maxB)
+  noFreezeA : s.readU32 (l.mintA + 88 + 46) = 0
+  sqrt : sh.toNat * sh.toNat ≤ maxA.toNat * maxB.toNat ∧ maxA.toNat * maxB.toNat < (sh.toNat + 1) * (sh.toNat + 1)
+  above : 1000 < sh.toNat
+  minOk : minShares.toNat ≤ sh.toNat - 1000
+  moved : Deposited s s' l maxA maxB (sh - locked) maxA maxB sh
 
 /-- A later deposit (some shares already): lean-amm's step, and what it moved. -/
 structure LaterDeposit (s s' : SvmState) (l : LeanAmm.Liquidity) (maxA maxB minShares : UInt64) : Prop where
@@ -767,7 +738,7 @@ walk's fourteen accounts; and the deposit is the first (`FirstDeposit`) or a lat
 SPL Token's `TransferChecked` and `MintTo` behave as specified, Token-2022's `TransferChecked` for the two mints,
 which have `P`; the accounts are where the runtime puts them (`LiqLayout`, given they are no duplicates). -/
 theorem deposit_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
-    (hsp : 1400 ≤ s.stackSp.toNat)
+    (hsp : 2000 ≤ s.stackSp.toNat)
     (hL : LiqNonDup s (walkLiq s a0) → LiqLayout s (walkLiq s a0))
     (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
     (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key)
@@ -775,7 +746,8 @@ theorem deposit_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P
     (hM : MintToSpec s.cpiHandler tokenProgramKey)
     (h : Launchpad.deposit a0 progId ixPtr ixLen s = .ok u s') :
     25 ≤ ixLen ∧ LiqOk s progId (walkLiq s a0) ∧ 0 < s.readU64 (ixPtr + 1) ∧ 0 < s.readU64 (ixPtr + 9) ∧
-    (FirstDeposit s s' (walkLiq s a0) (s.readU64 (ixPtr + 1)) (s.readU64 (ixPtr + 9)) (s.readU64 (ixPtr + 17)) ∨
+    ((∃ sh, FirstDeposit s s' (walkLiq s a0) (s.readU64 (ixPtr + 1)) (s.readU64 (ixPtr + 9)) (s.readU64 (ixPtr + 17))
+        sh) ∨
      LaterDeposit s s' (walkLiq s a0) (s.readU64 (ixPtr + 1)) (s.readU64 (ixPtr + 9)) (s.readU64 (ixPtr + 17))) := by
   unfold Launchpad.deposit loadU64 loadU8 AccountView.dataPtr AccountView.keyPtr at h
   run_simp at h
@@ -805,20 +777,28 @@ theorem deposit_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P
     obtain ⟨_, t4, h4, k4⟩ := bind_ok k3
     obtain ⟨hdec, e4⟩ := require_ok h4
     subst t4
-    obtain ⟨_, t5, h5, k5⟩ := bind_ok k4
-    obtain ⟨hgt, e5⟩ := require_ok h5
-    subst t5
+    unfold AccountView.readDataU32 at k4
+    simp only [load32_bind] at k4
+    run_simp at k4
+    simp only [ite_err_ok, beq_iff_eq] at k4
+    obtain ⟨hfz, k4⟩ := k4
+    obtain ⟨sh, t5, h5, k5⟩ := bind_ok k4
+    have sq := sqrtProduct_ok (by omega) h5
+    obtain ⟨o5, l5⟩ := sqrtProduct_stack (by omega) h5
     obtain ⟨_, t6, h6, k6⟩ := bind_ok k5
-    obtain ⟨hmin, e6⟩ := require_ok h6
+    obtain ⟨hgt, e6⟩ := require_ok h6
     subst t6
+    obtain ⟨_, t7, h7, k7⟩ := bind_ok k6
+    obtain ⟨hmin, e7⟩ := require_ok h7
+    subst t7
     simp only [Bool.and_eq_true, beq_iff_eq] at hdec
     have hgt' := UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true hgt)
     have hmin' := UInt64.le_iff_toNat_le.mp (of_decide_eq_true hmin)
     have hl : (locked : UInt64).toNat = 1000 := rfl
     rw [hl] at hgt'
     rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_of_lt (of_decide_eq_true hgt)), hl] at hmin'
-    exact ⟨hz, hdec.1, oA, iA, hdec.2, oB, iB, hgt', hmin',
-      depositCore_ok (StackOnly.refl s) (by omega) L hTA hQA hTB hQB ok.tokenProg hM rfl k6⟩
+    exact ⟨sh, hz, hdec.1, oA, iA, hdec.2, oB, iB, by rw [UInt64.add_assoc]; exact hfz, sq, hgt', hmin',
+      depositCore_ok o5 (by omega) L hTA hQA hTB hQB ok.tokenProg hM rfl k7⟩
   · simp only [hz, ↓reduceIte] at k
     right
     obtain ⟨⟨sh, pA, pB, nA, nB, nS⟩, t2, h2, k2⟩ := bind_ok k
@@ -860,7 +840,7 @@ theorem withdraw_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {
   run_simp at k1
   simp only [ite_err_ok, Bool.and_eq_true, Launchpad.offResA, Launchpad.offResB, Launchpad.offShares,
     Launchpad.offBump, Launchpad.offDecA, Launchpad.offDecB, Launchpad.offLocked] at k1
-  obtain ⟨⟨g1, g2⟩, k⟩ := k1
+  obtain ⟨-, ⟨g1, g2⟩, k⟩ := k1
   have L := hL ok.nonDup
   obtain ⟨QA, hTA, hQA⟩ := sideSpec ok.progA hT hT22 hPA
   obtain ⟨QB, hTB, hQB⟩ := sideSpec ok.progB hT hT22 hPB
@@ -951,8 +931,8 @@ theorem entrypoint_deposit {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → 
     (hM : MintToSpec s.cpiHandler tokenProgramKey) :
     nAcc s = 14 ∧ 25 ≤ s.readU64 (ixAt s) ∧ LiqOk s (progIdOf s) (walkLiq s 0x400000008) ∧
     0 < s.readU64 (ixAt s + 8 + 1) ∧ 0 < s.readU64 (ixAt s + 8 + 9) ∧
-    (FirstDeposit s s' (walkLiq s 0x400000008) (s.readU64 (ixAt s + 8 + 1)) (s.readU64 (ixAt s + 8 + 9))
-        (s.readU64 (ixAt s + 8 + 17)) ∨
+    ((∃ sh, FirstDeposit s s' (walkLiq s 0x400000008) (s.readU64 (ixAt s + 8 + 1))
+        (s.readU64 (ixAt s + 8 + 9)) (s.readU64 (ixAt s + 8 + 17)) sh) ∨
      LaterDeposit s s' (walkLiq s 0x400000008) (s.readU64 (ixAt s + 8 + 1)) (s.readU64 (ixAt s + 8 + 9))
         (s.readU64 (ixAt s + 8 + 17))) := by
   have hP' := hP

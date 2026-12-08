@@ -755,6 +755,8 @@ structure BuybackOk (s : SvmState) (progId : Ptr) (b : Buyback) : Prop where
   solVaultRec : key s (b.pool + 88 + 112) = key s (b.solVault + 8)
   leanMintRec : key s (b.pool + 88 + 16) = key s (b.leanMint + 8)
   wsolMintRec : key s (b.pool + 88 + 48) = key s (b.wsolMint + 8)
+  wsolMint : key s (b.wsolMint + 8) = wsolKey
+  amm : s.readU8 (b.pool + 88 + 257) = phaseAmm
 
 set_option maxHeartbeats 16000000 in
 /-- BuybackAndBurn: the most SOL to spend at byte 1, the least LEAN to take at byte 9; the checks `BuybackOk`;
@@ -778,9 +780,9 @@ theorem buybackAndBurn_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : U
         (s.readU64 ((walkBuyback s a0).cfg + 88 + 296)))
       (s.readU64 (ixPtr + 9)) (s.readU16 ((walkBuyback s a0).pool + 88 + 12)) out nB nA := by
   unfold Launchpad.buybackAndBurn tokenAmount nextDistinct AccountView.requireNonDup Launchpad.checkPool checkConfig
-    checkTokenProg checkToken2022 requireInConfig requireRecorded keyIs AccountView.isWritable AccountView.isSigner
-    AccountView.ownerPtr AccountView.dataLen AccountView.dataPtr AccountView.keyPtr loadU64 loadU8
-    loadU16 at h
+    checkTokenProg checkToken2022 requireInConfig requireRecorded checkWsolMint isWsol keyIs AccountView.isWritable
+    AccountView.isSigner AccountView.ownerPtr AccountView.dataLen AccountView.dataPtr AccountView.keyPtr loadU64
+    loadU8 loadU16 at h
   run_simp at h
   simp only [ite_err_ok, SvmStep.ok.injEq, ABI.nonDupMarker, UInt64.add_zero, Bool.and_eq_true, beq_iff_eq] at h
   have ew : walkBuyback s a0 = ⟨a0, Spec.nextAcc s a0, Spec.nextAcc s (Spec.nextAcc s a0),
@@ -808,7 +810,10 @@ theorem buybackAndBurn_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : U
         else s.readU64 (a3 + 88 + 64)) else s.readU64 (a1 + 88 + cMaxBuyback)) =
       buyIn (s.readU64 (ixPtr + 1)) (s.readU64 (a3 + 88 + 64)) (s.readU64 (a1 + 88 + cMaxBuyback)) from rfl] at h
   obtain ⟨hlen, n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, sg, cw, co, cl, cm, ck, cT, c22, rA, rB, rP,
-    rL, rU, pw, po, pl, pm, qA, qL, qS, qM, qW, hpos, h⟩ := h
+    rL, rU, pw, po, pl, pm, qA, qL, qS, qM, qW, wm, ph, hpos, h⟩ := h
+  have hwm : key s (a9 + 8) = wsolKey := by
+    obtain ⟨⟨⟨w0, w1⟩, w2⟩, w3⟩ := wm
+    simp only [key, wsolKey, w0, w1, w2, w3]
   obtain ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩ := cT
   obtain ⟨⟨⟨j0, j1⟩, j2⟩, j3⟩ := c22
   have hkT : key s (a11 + 8) = tokenProgramKey := by simp only [key, tokenProgramKey, k0, k1, k2, k3]
@@ -819,7 +824,7 @@ theorem buybackAndBurn_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : U
     rcases ha with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
       first | exact n0 | exact n1 | exact n2 | exact n3 | exact n4 | exact n5 | exact n6 | exact n7 | exact n8 | exact n9 | exact n10 | exact n11 | exact n12
   refine ⟨hlen, ⟨nd, sg, cw, ⟨co, cl, cm⟩, ck, hkT, hk22, rA, rB, rP, rL, rU, ⟨⟨po, pl, pm⟩, pw⟩, qA, qL, qS, qM,
-    qW⟩, hpos, ?_⟩
+    qW, hwm, by show s.mem _ = _; simpa [offPhase] using ph⟩, hpos, ?_⟩
   exact buybackFx_ok (b := ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12⟩) (by omega) (hL nd) hkT hk22 hT
     hT22 hB22 hP h
 

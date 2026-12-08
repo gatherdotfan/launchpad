@@ -270,23 +270,13 @@ theorem bytesAt_congr {m m' : Mem} {a : UInt64} {n : Nat} (hn : a.toNat + n < 2 
     rw [UInt64.toNat_add, Nat.toUInt64_eq, h1]; omega
   exact h _ (by omega) (by omega)
 
-/-- What `checkWsolAccount` tests: an SPL Token account, at least 165 bytes, of wSOL. -/
+/-- What `checkWsolAccount` tests: an SPL Token account, at least 165 bytes, of wSOL, initialized. -/
 theorem checkWsolAccount_keys {a : Ptr} {s s' : SvmState} {u : Unit}
     (h : checkWsolAccount a s = .ok u s') :
-    s' = s ∧ key s (a + 40) = tokenProgramKey ∧ 165 ≤ s.readU64 (a + 80) ∧ key s (a + 88) = wsolKey := by
-  unfold checkWsolAccount keyIs isWsol AccountView.ownerPtr AccountView.dataLen AccountView.dataPtr loadU64 at h
-  run_simp at h
-  ok_split h
-  rename_i h0 h1
-  obtain ⟨h2, rfl⟩ := require_ok h
-  simp only [Bool.and_eq_true, beq_iff_eq, UInt64.add_zero] at h0 h2
-  obtain ⟨⟨⟨o0, o1⟩, o2⟩, o3⟩ := h0
-  obtain ⟨⟨⟨w0, w1⟩, w2⟩, w3⟩ := h2
-  refine ⟨rfl, ?_, h1, ?_⟩
-  · simp only [key, tokenProgramKey, UInt64.add_assoc, UInt64.reduceAdd] at o0 o1 o2 o3 ⊢
-    rw [o0, o1, o2, o3]
-  · simp only [key, wsolKey, UInt64.add_assoc, UInt64.reduceAdd] at w0 w1 w2 w3 ⊢
-    rw [w0, w1, w2, w3]
+    s' = s ∧ key s (a + 40) = tokenProgramKey ∧ 165 ≤ s.readU64 (a + 80) ∧ key s (a + 88) = wsolKey ∧
+      s.readU8 (a + 88 + 108) = 1 := by
+  obtain ⟨e, w⟩ := checkWsolAccount_ok h
+  exact ⟨e, w.owner, w.len, w.mint, w.init⟩
 
 /-! ## InitConfig -/
 
@@ -345,6 +335,9 @@ structure InitOk (s : SvmState) (progId : Ptr) (w : InitAccounts) : Prop where
   treasuryOwner : key s (w.treasury + 40) = tokenProgramKey
   treasuryLen : 165 ≤ s.readU64 (w.treasury + 80)
   treasuryWsol : key s (w.treasury + 88) = wsolKey
+  cfgNotSigner : s.readU8 (w.cfg + 1) = 0
+  leanMintNoFreeze : s.readU32 (w.leanMint + 88 + 46) = 0
+  treasuryInit : s.readU8 (w.treasury + 88 + 108) = 1
 
 /-- Where the runtime puts InitConfig's fourteen accounts and the program id: above a stack with the 976 bytes
 the three System calls use, each with 16 MiB to spare before the end of memory; the authority's and Config's
@@ -463,7 +456,9 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
   generalize e12 : Spec.nextAcc s a11 = a12 at *
   generalize e13 : Spec.nextAcc s a12 = a13 at *
   obtain ⟨hlen, n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, sg, cS, cT, c22, cW, cP, cPo, cPl, cP2,
-    cPd, cDo, cDl, cD3, cD12, cDk, h⟩ := h
+    cPd, cDo, cDl, cD3, cD12, cDk, cNS, h⟩ := h
+  have cNS' : s.readU8 (a1 + 1) = 0 := by
+    show s.mem _ = 0; simpa [Bool.not_eq_true', bne_eq_false_iff_eq] using cNS
   have hsys : key s (a11 + 8) = (0, 0, 0, 0) := by
     simp only [UInt64.or_eq_zero_iff] at cS
     obtain ⟨⟨⟨z0, z1⟩, z2⟩, z3⟩ := cS
@@ -499,12 +494,16 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
   -- the checks after it
   obtain ⟨_, t3, h3, h⟩ := bind_ok h
   obtain ⟨et, -, hoL, hiL⟩ := checkMint_ok h3; subst t3
+  unfold AccountView.readDataU32 at h
+  simp only [load32_bind] at h
+  obtain ⟨_, t3, h3, h⟩ := bind_ok h
+  obtain ⟨hfz, et⟩ := require_ok h3; subst t3
   obtain ⟨_, t3, h3, h⟩ := bind_ok h
   obtain ⟨et, VB⟩ := checkVault_ok h3; subst t3
   obtain ⟨_, t3, h3, h⟩ := bind_ok h
   obtain ⟨et, VU⟩ := checkVault_ok h3; subst t3
   obtain ⟨_, t3, h3, h⟩ := bind_ok h
-  obtain ⟨et, tO, tL, tW⟩ := checkWsolAccount_keys h3; subst t3
+  obtain ⟨et, tO, tL, tW, tI⟩ := checkWsolAccount_keys h3; subst t3
   -- the record
   unfold writeDefaults at h
   unfold storeU64 storeU8 storeU16 at h
@@ -533,7 +532,7 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
       ⟨(show a2.toNat ≤ a4.toNat by omega), v2⟩,
     VaultOk.restack <| VU.back (s := { s with stackSp := a2 }) AG ⟨(show a2.toNat ≤ a8.toNat by omega), w8'⟩
       ⟨(show a2.toNat ≤ a7.toNat by omega), w7'⟩ ⟨(show a2.toNat ≤ a13.toNat by omega), w13'⟩
-      ⟨(show a2.toNat ≤ a4.toNat by omega), v2⟩, ?_, ?_, ?_⟩,
+      ⟨(show a2.toNat ≤ a4.toNat by omega), v2⟩, ?_, ?_, ?_, cNS', ?_, ?_⟩,
     ?_, t2, ?_, Ah.trans Ch, ?_, ?_, ?_, ?_, rfl⟩
   · simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
     exact ⟨n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13⟩
@@ -545,6 +544,11 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
   · dsimp only; rw [← K (a9 + 40) (by lin) (by lin)]; exact tO
   · dsimp only; rw [← R (a9 + 80) (by lin) (by lin)]; exact tL
   · dsimp only; rw [← K (a9 + 88) (by lin) (by lin)]; exact tW
+  · dsimp only
+    have hz : t2.readU32 (a7 + 88 + 46) = 0 := by simpa [UInt64.add_assoc, ABI.accDataOffset] using hfz
+    rw [← hz]; exact (AG.rd32 (p := a7 + 88 + 46) (by show a2.toNat ≤ _; lin) (by lin)).symm
+  · dsimp only
+    show s.mem _ = _; rw [← T2F (a9 + 88 + 108) (by lin) (Or.inr (by lin))]; exact tI
   · dsimp only
     intro cs pid hS hn
     have e48 : (a4 + 8).toNat = a4.toNat + 8 := by lin

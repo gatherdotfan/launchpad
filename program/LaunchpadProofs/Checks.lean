@@ -34,6 +34,7 @@ variable {β : Type} (s : SvmState)
 @[simp] theorem load8_bind (p : Ptr) (f : UInt8 → SolanaM β) : (rawLoadU8 p >>= f) s = f (s.readU8 p) s := rfl
 @[simp] theorem load16_bind (p : Ptr) (f : UInt16 → SolanaM β) : (rawLoadU16 p >>= f) s = f (s.readU16 p) s := rfl
 @[simp] theorem load64_bind (p : Ptr) (f : UInt64 → SolanaM β) : (rawLoadU64 p >>= f) s = f (s.readU64 p) s := rfl
+@[simp] theorem load32_bind (p : Ptr) (f : UInt32 → SolanaM β) : (rawLoadU32 p >>= f) s = f (s.readU32 p) s := rfl
 @[simp] theorem store8_bind (p : Ptr) (v : UInt8) (f : Unit → SolanaM β) :
     (rawStoreU8 p v >>= f) s = f () (s.writeU8 p v) := rfl
 @[simp] theorem store16_bind (p : Ptr) (v : UInt16) (f : Unit → SolanaM β) :
@@ -93,6 +94,10 @@ macro "run_simp" " at " h:ident : tactic => `(tactic| simp only [require_bind, r
 
 /-- Closes the failing branches of a check chain simplified to nested `if`s. -/
 macro "ok_split" h:ident : tactic => `(tactic| repeat (split at $h:ident <;> (try cases $h:ident)))
+
+/-- Wrapped SOL's key, `So11111111111111111111111111111111111111112`, as four little-endian words. -/
+abbrev wsolKey : UInt64 × UInt64 × UInt64 × UInt64 :=
+  (0x8481abfe57889b06, 0x35c01846637f68fb, 0x553beb1adc39c4da, 0x0100000000f0a098)
 
 /-- What `checkPoolRead` tests of a pool: the program owns it, it is a pool's size and has a pool's magic. -/
 structure PoolRead (s : SvmState) (pool progId : Ptr) : Prop where
@@ -159,7 +164,7 @@ end LaunchpadProofs
 
 namespace LaunchpadProofs
 
-open LeanSVM
+open LeanSVM Kit Launchpad
 
 /-! ## The input, as the runtime lays it out at `0x400000000` -/
 
@@ -190,5 +195,87 @@ macro "entry_intro " h:ident hop:ident st:ident hlen:ident hn:ident : tactic => 
   simp (config := { decide := true }) only [ite_false, ite_true, require_bind, ite_err_ok, beq_iff_eq,
     decide_eq_true_eq] at $h:ident
   obtain ⟨$hlen:ident, $hn:ident, $h:ident⟩ := $h:ident))
+
+/-! ## wSOL token accounts -/
+
+/-- What `checkWsolAccount` tests: an initialized SPL Token account (owned by the token program, at least 165
+bytes, account state 1) of wrapped SOL. -/
+structure WsolAccount (s : SvmState) (a : Ptr) : Prop where
+  owner : key s (a + 40) = tokenProgramKey
+  len : 165 ≤ s.readU64 (a + 80)
+  mint : key s (a + 88) = wsolKey
+  init : s.readU8 (a + 88 + 108) = 1
+
+theorem checkWsolAccount_ok {a : Ptr} {s s' : SvmState} {u : Unit} (h : checkWsolAccount a s = .ok u s') :
+    s' = s ∧ WsolAccount s a := by
+  unfold checkWsolAccount isWsol keyIs AccountView.ownerPtr AccountView.dataLen AccountView.dataPtr loadU64
+    loadU8 at h
+  run_simp at h
+  simp only [ite_err_ok, SvmStep.ok.injEq, Bool.and_eq_true, beq_iff_eq, UInt64.add_zero] at h
+  obtain ⟨⟨⟨⟨o0, o1⟩, o2⟩, o3⟩, hl, ⟨⟨⟨m0, m1⟩, m2⟩, m3⟩, hi, -, rfl⟩ := h
+  exact ⟨rfl, by simp only [key, tokenProgramKey, o0, o1, o2, o3], hl, by simp only [key, wsolKey, m0, m1, m2, m3],
+    hi⟩
+
+/-! ## `memset` to zero -/
+
+/-- What `memset d 0 n` leaves of `t`: the `n` bytes from `d` zero (`zeroFill_mem`), nothing else changed. -/
+def zeroFill (t : SvmState) (d n : UInt64) : SvmState := sysMemset.loop d 0 n n.toNat t
+
+@[simp] theorem memset_bind {β : Type} (s : SvmState) (d n : UInt64) (f : Unit → SolanaM β) :
+    (memset d 0 n >>= f) s = f () (zeroFill s d n) := rfl
+
+theorem zeroFill_loop (d n : UInt64) : ∀ (i : Nat) (st : SvmState), i ≤ n.toNat →
+    sysMemset.loop d 0 n i st = { st with mem := fun x =>
+      if n.toNat - i ≤ (x - d).toNat ∧ (x - d).toNat < n.toNat then 0 else st.mem x }
+  | 0, st, _ => by
+    show st = _
+    cases st; simp only [SvmState.mk.injEq, and_true]; funext x; rw [if_neg (by omega)]
+  | j + 1, st, hj => by
+    show sysMemset.loop d 0 n j _ = _
+    rw [zeroFill_loop d n j _ (by omega)]
+    simp only [SvmState.writeU8]
+    congr 1; funext x
+    have ho : ((n.toNat - (j + 1)).toUInt64).toNat = n.toNat - (j + 1) := by
+      have := n.toNat_lt; simp only [Nat.toUInt64_eq, UInt64.toNat_ofNat']; omega
+    have hx : (x == d + (n.toNat - (j + 1)).toUInt64) = true ↔ (x - d).toNat = n.toNat - (j + 1) := by
+      have key : ∀ o : UInt64, (x = d + o ↔ (x - d).toNat = o.toNat) := by
+        intro o
+        have c1 : d + o - d = o := by apply UInt64.toBitVec_inj.mp; simp; bv_omega
+        have c2 : d + (x - d) = x := by apply UInt64.toBitVec_inj.mp; simp; bv_omega
+        constructor
+        · intro h; subst h; rw [c1]
+        · intro h; rw [← UInt64.toNat_inj.mp h, c2]
+      rw [beq_iff_eq, key, ho]
+    by_cases e : (x - d).toNat = n.toNat - (j + 1)
+    · have hb := hx.mpr e
+      simp only [hb, ite_true]
+      rw [if_neg (by omega), if_pos (by omega)]; rfl
+    · have hf : (x == d + (n.toNat - (j + 1)).toUInt64) = false := by
+        rw [Bool.eq_false_iff]; exact fun h => e (hx.mp h)
+      simp only [hf]
+      by_cases c : n.toNat - j ≤ (x - d).toNat ∧ (x - d).toNat < n.toNat
+      · have c' : n.toNat - (j + 1) ≤ (x - d).toNat ∧ (x - d).toNat < n.toNat := by omega
+        simp only [c, c', and_self, ite_true]
+      · have c' : ¬(n.toNat - (j + 1) ≤ (x - d).toNat ∧ (x - d).toNat < n.toNat) := by
+          intro ⟨a, b⟩; exact c ⟨by omega, b⟩
+        simp only [c, c', ite_false, Bool.false_eq_true]
+      
+theorem zeroFill_eq (t : SvmState) (d n : UInt64) :
+    zeroFill t d n = { t with mem := fun x => if (x - d).toNat < n.toNat then 0 else t.mem x } := by
+  unfold zeroFill
+  rw [zeroFill_loop d n n.toNat t (Nat.le_refl _)]
+  congr 1; funext x; simp
+
+/-- The `n` bytes from `d` (wrapping) are zero; every other byte is as it was. -/
+theorem zeroFill_mem (t : SvmState) (d n x : UInt64) :
+    (zeroFill t d n).mem x = if (x - d).toNat < n.toNat then 0 else t.mem x := by
+  rw [zeroFill_eq]
+
+@[simp] theorem zeroFill_stackSp (t : SvmState) (d n : UInt64) : (zeroFill t d n).stackSp = t.stackSp := by
+  rw [zeroFill_eq]
+@[simp] theorem zeroFill_cpiHandler (t : SvmState) (d n : UInt64) : (zeroFill t d n).cpiHandler = t.cpiHandler := by
+  rw [zeroFill_eq]
+@[simp] theorem zeroFill_logs (t : SvmState) (d n : UInt64) : (zeroFill t d n).logs = t.logs := by
+  rw [zeroFill_eq]
 
 end LaunchpadProofs

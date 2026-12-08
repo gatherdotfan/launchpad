@@ -277,7 +277,7 @@ structure TradeLayout (s : SvmState) (t : Trade) : Prop where
   s7 : t.vaultB.toNat + 10336 ≤ t.userA.toNat
   s8 : t.userA.toNat + 10336 ≤ t.userB.toNat
   s9 : t.userB.toNat + 10336 ≤ t.tok22.toNat
-  s10 : t.tok22.toNat + 10336 ≤ t.tokenProg.toNat
+  s10 : t.tok22.toNat ≤ t.tokenProg.toNat
   top : t.tokenProg.toNat + 2 ^ 24 < 2 ^ 64
   lenVA : s.readU64 (t.vaultA + 80) ≤ 10485760
   lenVB : s.readU64 (t.vaultB + 80) ≤ 10485760
@@ -576,7 +576,7 @@ theorem tradeLayout_of {s : SvmState} {progId : Ptr} (hP' : Spec.InputLaidOut s)
   unfold Spec.InRegion at r0 r10
   exact ⟨by rw [hsp]; simp; exact Nat.le_trans (by decide) r0.1, g 0 (by omega) d0, g 1 (by omega) d1,
     g 2 (by omega) d2, gap, g 4 (by omega) d4, g 5 (by omega) d5, g 6 (by omega) d6, g 7 (by omega) d7,
-    g 8 (by omega) d8, g 9 (by omega) d9, r10.2,
+    g 8 (by omega) d8, Nat.le_trans (Nat.le_add_right _ _) (g 9 (by omega) d9), r10.2,
     UInt64.le_iff_toNat_le.mpr (by have := len 5 (by omega) d5; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 6 (by omega) d6; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 7 (by omega) d7; simp only [UInt64.reduceToNat]; exact this),

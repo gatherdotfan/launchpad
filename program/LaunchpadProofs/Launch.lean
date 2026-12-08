@@ -554,6 +554,41 @@ theorem key_frame {s t : SvmState} {p : Ptr} (hp : p.toNat + 32 < 2 ^ 64)
     (h : ∀ x : UInt64, p.toNat ≤ x.toNat → x.toNat < p.toNat + 32 → t.mem x = s.mem x) : key t p = key s p :=
   key_of hp h
 
+/-! ### Reading through `zeroFill` -/
+
+theorem zf_out {t : SvmState} {d n x : UInt64} (hn : d.toNat + n.toNat < 2 ^ 64)
+    (h : x.toNat < d.toNat ∨ d.toNat + n.toNat ≤ x.toNat) : (zeroFill t d n).mem x = t.mem x := by
+  rw [zeroFill_mem, if_neg]; rw [UInt64.toNat_sub]; have := x.toNat_lt; have := d.toNat_lt; intro hh; rcases h with h | h
+  · rw [Nat.mod_eq_of_lt (by omega)] at hh; omega
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)] at hh; omega
+
+theorem zf_in {t : SvmState} {d n x : UInt64} (hn : d.toNat + n.toNat < 2 ^ 64)
+    (h1 : d.toNat ≤ x.toNat) (h2 : x.toNat < d.toNat + n.toNat) : (zeroFill t d n).mem x = 0 := by
+  rw [zeroFill_mem, if_pos]; rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr h1)]; omega
+
+theorem zf_key {t : SvmState} {d n p : UInt64} (hn : d.toNat + n.toNat < 2 ^ 64) (hp : p.toNat + 32 < 2 ^ 64)
+    (h : p.toNat + 32 ≤ d.toNat ∨ d.toNat + n.toNat ≤ p.toNat) : key (zeroFill t d n) p = key t p :=
+  key_frame hp fun x h1 h2 => zf_out hn (by omega)
+
+theorem zf_rd64 {t : SvmState} {d n p : UInt64} (hn : d.toNat + n.toNat < 2 ^ 64) (hp : p.toNat + 8 < 2 ^ 64)
+    (h : p.toNat + 8 ≤ d.toNat ∨ d.toNat + n.toNat ≤ p.toNat) : (zeroFill t d n).readU64 p = t.readU64 p :=
+  rd_of hp fun x h1 h2 => zf_out hn (by omega)
+
+theorem zf_rd16 {t : SvmState} {d n p : UInt64} (hn : d.toNat + n.toNat < 2 ^ 64) (hp : p.toNat + 2 < 2 ^ 64)
+    (h : p.toNat + 2 ≤ d.toNat ∨ d.toNat + n.toNat ≤ p.toNat) : (zeroFill t d n).readU16 p = t.readU16 p := by
+  unfold SvmState.readU16
+  have e : (p + 1).toNat = p.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+  rw [zf_out hn (by omega), zf_out hn (by rw [e]; omega)]
+
+theorem zf_rd64_in {t : SvmState} {d n p : UInt64} (hn : d.toNat + n.toNat < 2 ^ 64)
+    (h1 : d.toNat ≤ p.toNat) (h2 : p.toNat + 8 ≤ d.toNat + n.toNat) : (zeroFill t d n).readU64 p = 0 := by
+  have : (zeroFill t d n).readU64 p = ({ t with mem := fun _ => 0 } : SvmState).readU64 p :=
+    rd_of (by omega) fun x a b => zf_in hn (by omega) (by omega)
+  rw [this]; simp [SvmState.readU64, SvmState.readU32]
+
+theorem zf_only (t : SvmState) (d n : UInt64) : Only t (zeroFill t d n) := ⟨_, t.stackSp, zeroFill_eq t d n⟩
+
+
 theorem key_w64 {s : SvmState} {a p : Ptr} {v : UInt64} (h : a.toNat + 8 ≤ p.toNat ∨ p.toNat + 32 ≤ a.toNat)
     (ha : a.toNat + 8 < 2 ^ 64) (hp : p.toNat + 32 < 2 ^ 64) : key (s.writeU64 a v) p = key s p :=
   key_frame hp fun x _ _ => mw64 (by omega) ha
@@ -605,16 +640,93 @@ structure PoolRecord (s t : SvmState) (d c : Ptr) (bump : UInt8) (mint wsolMint 
   kCreator : key t (d + 280) = key s (creator + 8)
   launchSlot : t.readU64 (d + 312) = slot
   graduation : t.readU64 (d + 320) = s.readU64 (c + 288)
+  shares : t.readU64 (d + 224) = 0
+  tail : ∀ x : UInt64, d.toNat + 328 ≤ x.toNat → x.toNat < d.toNat + 512 → t.mem x = 0
 
-/-- `writeLaunchPool`'s result: the record, and nothing else changed (below the running totals at 328, nor outside
-the record; the shares field, at 224, kept). -/
+/-- `writeLaunchPool`'s result: the record (all 512 bytes zero first, so no shares and no running totals from
+byte 328 on), and nothing outside the record changed. -/
 structure PoolWritten (s t : SvmState) (d c : Ptr) (bump : UInt8) (mint wsolMint vaultA vaultB lpMint auth creator : Ptr)
     (slot : UInt64) : Prop where
   record : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator slot
-  frame : ∀ x : UInt64, (x.toNat < d.toNat ∨ d.toNat + 328 ≤ x.toNat) → t.mem x = s.mem x
-  shares : t.readU64 (d + 224) = s.readU64 (d + 224)
+  frame : ∀ x : UInt64, (x.toNat < d.toNat ∨ d.toNat + 512 ≤ x.toNat) → t.mem x = s.mem x
   only : Only s t
   sp : t.stackSp = s.stackSp
+
+/-- A `PoolRecord` carries over to states agreeing with these on what it reads: the seven keys and Config's
+parameters in the state before, the record in the state after. -/
+theorem PoolRecord.transport {s s2 t t2 : SvmState} {d c : Ptr} {bump : UInt8}
+    {mint wsolMint vaultA vaultB lpMint auth creator : Ptr} {slot : UInt64}
+    (hd : d.toNat + 2 ^ 20 < 2 ^ 64) (hc : c.toNat + 2 ^ 20 < 2 ^ 64)
+    (q1 : mint.toNat + 2 ^ 20 < 2 ^ 64) (q2 : wsolMint.toNat + 2 ^ 20 < 2 ^ 64) (q3 : vaultA.toNat + 2 ^ 20 < 2 ^ 64)
+    (q4 : vaultB.toNat + 2 ^ 20 < 2 ^ 64) (q5 : lpMint.toNat + 2 ^ 20 < 2 ^ 64) (q6 : auth.toNat + 2 ^ 20 < 2 ^ 64)
+    (q7 : creator.toNat + 2 ^ 20 < 2 ^ 64)
+    (hK : ∀ a ∈ [mint, wsolMint, vaultA, vaultB, lpMint, auth, creator], ∀ x : UInt64, a.toNat + 8 ≤ x.toNat →
+      x.toNat < a.toNat + 40 → s2.mem x = s.mem x)
+    (hC : ∀ x : UInt64, c.toNat + 272 ≤ x.toNat → x.toNat < c.toNat + 296 → s2.mem x = s.mem x)
+    (hT : ∀ x : UInt64, d.toNat ≤ x.toNat → x.toNat < d.toNat + 512 → t2.mem x = t.mem x)
+    (R : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator slot) :
+    PoolRecord s2 t2 d c bump mint wsolMint vaultA vaultB lpMint auth creator slot := by
+  simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at hK
+  obtain ⟨k1, k2, k3, k4, k5, k6, k7⟩ := hK
+  have hD : ∀ o : UInt64, o.toNat ≤ 1024 → (d + o).toNat = d.toNat + o.toNat := fun o ho => by
+    rw [UInt64.toNat_add]; omega
+  have hCc : ∀ o : UInt64, o.toNat ≤ 1024 → (c + o).toNat = c.toNat + o.toNat := fun o ho => by
+    rw [UInt64.toNat_add]; omega
+  have kk : ∀ a : Ptr, a.toNat + 2 ^ 20 < 2 ^ 64 → (∀ x : UInt64, a.toNat + 8 ≤ x.toNat → x.toNat < a.toNat + 40 →
+      s2.mem x = s.mem x) → key s2 (a + 8) = key s (a + 8) := fun a ha h =>
+    key_frame (by rw [UInt64.toNat_add]; simp; omega) fun x h1 h2 => h x (by rw [UInt64.toNat_add] at h1; simp at h1; omega)
+      (by rw [UInt64.toNat_add] at h2; simp at h2; omega)
+  have tk : ∀ o : UInt64, o.toNat + 32 ≤ 512 → key t2 (d + o) = key t (d + o) := fun o ho =>
+    key_frame (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
+      (by rw [hD o (by omega)] at h2; omega)
+  have t64 : ∀ o : UInt64, o.toNat + 8 ≤ 512 → t2.readU64 (d + o) = t.readU64 (d + o) := fun o ho =>
+    rd_of (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
+      (by rw [hD o (by omega)] at h2; omega)
+  have t16 : ∀ o : UInt64, o.toNat + 2 ≤ 512 → t2.readU16 (d + o) = t.readU16 (d + o) := fun o ho =>
+    rd16_of (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
+      (by rw [hD o (by omega)] at h2; omega)
+  have t8 : ∀ o : UInt64, o.toNat < 512 → t2.mem (d + o) = t.mem (d + o) := fun o ho =>
+    hT _ (by rw [hD o (by omega)]; omega) (by rw [hD o (by omega)]; omega)
+  have c16 : ∀ o : UInt64, 272 ≤ o.toNat → o.toNat + 2 ≤ 296 → s2.readU16 (c + o) = s.readU16 (c + o) := fun o h1 h2 =>
+    rd16_of (by rw [hCc o (by omega)]; omega) fun x a b => hC x (by rw [hCc o (by omega)] at a; omega)
+      (by rw [hCc o (by omega)] at b; omega)
+  have c64 : s2.readU64 (c + 288) = s.readU64 (c + 288) :=
+    rd_of (by rw [hCc 288 (by decide)]; simp; omega) fun x a b => hC x (by rw [hCc 288 (by decide)] at a; simp at a; omega)
+      (by rw [hCc 288 (by decide)] at b; simp at b; omega)
+  obtain ⟨f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24,
+    f25, f26, f27, f28, f29, f30⟩ := R
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+    ?_, ?_⟩
+  · rw [← f1, ← UInt64.add_zero d, t64 0 (by decide)]
+  · rw [← f2, t8 8 (by decide)]
+  · rw [← f3, t8 9 (by decide)]
+  · rw [← f4, t8 10 (by decide)]
+  · rw [← f5, t16 12 (by decide)]
+  · rw [tk 16 (by decide), f6, kk mint q1 k1]
+  · rw [tk 48 (by decide), f7, kk wsolMint q2 k2]
+  · rw [tk 80 (by decide), f8, kk vaultA q3 k3]
+  · rw [tk 112 (by decide), f9, kk vaultB q4 k4]
+  · rw [tk 144 (by decide), f10, kk lpMint q5 k5]
+  · rw [tk 176 (by decide), f11, kk auth q6 k6]
+  · rw [← f12, t64 208 (by decide)]
+  · rw [← f13, t64 216 (by decide)]
+  · rw [← f14, t64 232 (by decide)]
+  · rw [t64 240 (by decide), f15, c64]
+  · rw [← f16, t8 256 (by decide)]
+  · rw [← f17, t8 257 (by decide)]
+  · rw [← f18, t8 258 (by decide)]
+  · rw [t16 260 (by decide), f19, c16 272 (by decide) (by decide)]
+  · rw [t16 262 (by decide), f20, c16 274 (by decide) (by decide)]
+  · rw [t16 264 (by decide), f21, c16 276 (by decide) (by decide)]
+  · rw [t16 266 (by decide), f22, c16 278 (by decide) (by decide)]
+  · rw [t16 268 (by decide), f23, c16 282 (by decide) (by decide)]
+  · rw [t16 270 (by decide), f24, c16 284 (by decide) (by decide)]
+  · rw [t16 272 (by decide), f25, c16 286 (by decide) (by decide)]
+  · rw [tk 280 (by decide), f26, kk creator q7 k7]
+  · rw [← f27, t64 312 (by decide)]
+  · rw [t64 320 (by decide), f28, c64]
+  · rw [t64 224 (by decide), f29]
+  · intro x h1 h2; rw [hT x (by omega) (by omega)]; exact f30 x h1 h2
 
 set_option hygiene false in
 /-- The side conditions of `writeLaunchPool_ok`: on the numbers the addresses stand for. -/
@@ -635,42 +747,70 @@ theorem writeLaunchPool_ok {d c : Ptr} {bump : UInt8} {mint wsolMint vaultA vaul
     (t4 : lpMint.toNat + 2 ^ 20 < 2 ^ 64) (t5 : c.toNat + 2 ^ 20 < 2 ^ 64) (t6 : wsolMint.toNat + 2 ^ 20 < 2 ^ 64)
     (h : writeLaunchPool d c bump mint wsolMint vaultA vaultB lpMint auth creator slot s = .ok u s') :
     PoolWritten s s' d c bump mint wsolMint vaultA vaultB lpMint auth creator slot := by
-  unfold writeLaunchPool storeU64 storeU8 storeU16 loadU64 loadU16 AccountView.keyPtr at h
-  simp only [pubkeyCopy_bind, store64_bind, store8_bind, store16_bind, load64_bind, load16_bind, bind_bind',
-    pure_bind', store64_run, SvmStep.ok.injEq] at h
-  obtain ⟨-, rfl⟩ := h
+  unfold writeLaunchPool at h
+  rw [memset_bind] at h
+  generalize ht0 : zeroFill s d Launchpad.poolSize = t0 at h
+  have hn : d.toNat + (512 : UInt64).toNat < 2 ^ 64 := by simp; omega
+  have hz : ∀ x : UInt64, d.toNat ≤ x.toNat → x.toNat < d.toNat + 512 → t0.mem x = 0 := fun x h1 h2 => by
+    rw [← ht0]; exact zf_in hn h1 (by rw [show Launchpad.poolSize.toNat = 512 by decide]; exact h2)
+  have hout : ∀ x : UInt64, x.toNat < d.toNat ∨ d.toNat + 512 ≤ x.toNat → t0.mem x = s.mem x := fun x hx => by
+    rw [← ht0]; exact zf_out hn (by rw [show Launchpad.poolSize.toNat = 512 by decide]; exact hx)
+  have hsp0 : t0.stackSp = s.stackSp := by rw [← ht0]; simp
+  have hon0 : Only s t0 := by rw [← ht0]; exact zf_only s d 512
+  clear ht0
   have hD : ∀ o : UInt64, o.toNat ≤ 1024 → (d + o).toNat = d.toNat + o.toNat := fun o ho => by
     rw [UInt64.toNat_add]; omega
-  have hC : ∀ o : UInt64, o.toNat ≤ 1024 → (c + o).toNat = c.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hM : ∀ o : UInt64, o.toNat ≤ 1024 → (mint + o).toNat = mint.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hW : ∀ o : UInt64, o.toNat ≤ 1024 → (wsolMint + o).toNat = wsolMint.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hVA : ∀ o : UInt64, o.toNat ≤ 1024 → (vaultA + o).toNat = vaultA.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hVB : ∀ o : UInt64, o.toNat ≤ 1024 → (vaultB + o).toNat = vaultB.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hL : ∀ o : UInt64, o.toNat ≤ 1024 → (lpMint + o).toNat = lpMint.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hA : ∀ o : UInt64, o.toNat ≤ 1024 → (auth + o).toNat = auth.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hR : ∀ o : UInt64, o.toNat ≤ 1024 → (creator + o).toNat = creator.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  simp only [Launchpad.offMagic, Launchpad.offBump, Launchpad.offDecA, Launchpad.offDecB, Launchpad.offFee,
-    Launchpad.offMintA, Launchpad.offMintB, Launchpad.offVaultA, Launchpad.offVaultB, Launchpad.offLpMint,
-    Launchpad.offAuth, Launchpad.offResA, Launchpad.offResB, Launchpad.offVirtA, Launchpad.offVirtB,
-    Launchpad.offVersion, Launchpad.offPhase, Launchpad.offKind, Launchpad.offCurveFee, Launchpad.offCurveCreator,
-    Launchpad.offSnipeStart, Launchpad.offSnipeSlots, Launchpad.offAmmLp, Launchpad.offAmmProtocol,
-    Launchpad.offAmmCreator, Launchpad.offCreator, Launchpad.offLaunchSlot, Launchpad.offGraduation, cGraduation,
-    cCurveFee, cCurveCreator, cSnipeStart, cSnipeSlots, cAmmLp, cAmmProtocol, cAmmCreator, UInt64.add_zero,
-    ABI.accKeyOffset, UInt64.add_assoc, UInt64.reduceAdd]
-  refine ⟨⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-    ?_, ?_⟩, ?_, ?_, ⟨_, _, rfl⟩, rfl⟩
-  all_goals try intro x hx
-  all_goals simp (disch := pdisch) only [rd_apart, rd_same, rd_apart8, rd16', kc_rd, mw8, mw16, mw64, kc_mem,
-    mem_writeU8_self, mem_w16_lo, rd16_w8, rd16_w16, rd16_w64, kc_rd16, rd16_same, key_w64, key_w8, key_w16, key_kc,
-    kc_key]
+  have z64 : t0.readU64 (d + 224) = 0 := by
+    have e := hD 224 (by decide)
+    have : t0.readU64 (d + 224) = ({ t0 with mem := fun _ => 0 } : SvmState).readU64 (d + 224) :=
+      rd_of (by rw [e]; simp; omega) fun x a b => hz x (by rw [e] at a; simp at a; omega)
+        (by rw [e] at b; simp at b; omega)
+    rw [this]; simp [SvmState.readU64, SvmState.readU32]
+  have W : PoolRecord t0 s' d c bump mint wsolMint vaultA vaultB lpMint auth creator slot ∧
+      (∀ x : UInt64, (x.toNat < d.toNat ∨ d.toNat + 512 ≤ x.toNat) → s'.mem x = t0.mem x) ∧ Only t0 s' ∧
+      s'.stackSp = t0.stackSp := by
+    unfold storeU64 storeU8 storeU16 loadU64 loadU16 AccountView.keyPtr at h
+    simp only [pubkeyCopy_bind, store64_bind, store8_bind, store16_bind, load64_bind, load16_bind,
+      bind_bind', pure_bind', store64_run, SvmStep.ok.injEq] at h
+    obtain ⟨-, rfl⟩ := h
+    have hC : ∀ o : UInt64, o.toNat ≤ 1024 → (c + o).toNat = c.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    have hM : ∀ o : UInt64, o.toNat ≤ 1024 → (mint + o).toNat = mint.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    have hW : ∀ o : UInt64, o.toNat ≤ 1024 → (wsolMint + o).toNat = wsolMint.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    have hVA : ∀ o : UInt64, o.toNat ≤ 1024 → (vaultA + o).toNat = vaultA.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    have hVB : ∀ o : UInt64, o.toNat ≤ 1024 → (vaultB + o).toNat = vaultB.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    have hL : ∀ o : UInt64, o.toNat ≤ 1024 → (lpMint + o).toNat = lpMint.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    have hA : ∀ o : UInt64, o.toNat ≤ 1024 → (auth + o).toNat = auth.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    have hR : ∀ o : UInt64, o.toNat ≤ 1024 → (creator + o).toNat = creator.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
+    simp only [Launchpad.offMagic, Launchpad.offBump, Launchpad.offDecA, Launchpad.offDecB, Launchpad.offFee,
+      Launchpad.offMintA, Launchpad.offMintB, Launchpad.offVaultA, Launchpad.offVaultB, Launchpad.offLpMint,
+      Launchpad.offAuth, Launchpad.offResA, Launchpad.offResB, Launchpad.offVirtA, Launchpad.offVirtB,
+      Launchpad.offVersion, Launchpad.offPhase, Launchpad.offKind, Launchpad.offCurveFee, Launchpad.offCurveCreator,
+      Launchpad.offSnipeStart, Launchpad.offSnipeSlots, Launchpad.offAmmLp, Launchpad.offAmmProtocol,
+      Launchpad.offAmmCreator, Launchpad.offCreator, Launchpad.offLaunchSlot, Launchpad.offGraduation, cGraduation,
+      cCurveFee, cCurveCreator, cSnipeStart, cSnipeSlots, cAmmLp, cAmmProtocol, cAmmCreator, UInt64.add_zero,
+      ABI.accKeyOffset, UInt64.add_assoc, UInt64.reduceAdd] at z64 ⊢
+    refine ⟨⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+      ?_, ?_, ?_, ?_⟩, ?_, ⟨_, _, rfl⟩, rfl⟩
+    all_goals try intro x hx hx'
+    all_goals try intro x hx
+    all_goals try simp (disch := pdisch) only [rd_apart, rd_same, rd_apart8, rd16', kc_rd, mw8, mw16, mw64, kc_mem,
+      mem_writeU8_self, mem_w16_lo, rd16_w8, rd16_w16, rd16_w64, kc_rd16, rd16_same, key_w64, key_w8, key_w16,
+      key_kc, kc_key]
+    all_goals first | exact z64 | exact hz x (by omega) hx'
+  obtain ⟨R, F, O, SP⟩ := W
+  refine ⟨PoolRecord.transport (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega) ?_ ?_ (fun _ _ _ => rfl) R, fun x hx => (F x hx).trans (hout x hx), hon0.trans O, SP.trans hsp0⟩
+  · simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> exact fun x h1 h2 => (hout x (by omega)).symm
+  · exact fun x h1 h2 => (hout x (by omega)).symm
 
 /-! ## What keeps the clock, in a launch -/
 

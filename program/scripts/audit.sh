@@ -3,9 +3,11 @@
 #  1. The proofs build (the kernel checks every theorem).
 #  2. No escape hatch in the launchpad's proof sources: sorry, admit, axiom, native_decide,
 #     implemented_by, extern, unsafe, partial def, opaque.
-#  3. Every launchpad theorem printed by scripts/Axioms.lean rests on propext, Classical.choice and
-#     Quot.sound only. (lean-amm's own LeanAmm.Verify entries are listed there for comparison and are
-#     known to also rest on bv_decide's native certificates; they are not used by LaunchpadProofs.)
+#  3. Every theorem in the LaunchpadProofs and Launchpad namespaces, found by walking the environment
+#     (scripts/AxiomsAll.lean), rests on propext, Classical.choice and Quot.sound only.
+#  4. The same of the main theorems scripts/Axioms.lean prints for a reader. (lean-amm's own
+#     LeanAmm.Verify entries are listed there for comparison and are known to also rest on bv_decide's
+#     native certificates; they are not used by LaunchpadProofs.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 LAKE=${LAKE:-lake}
@@ -22,7 +24,10 @@ fi
 if grep -rnE '^\s*partial\s+def' $SRC; then echo "FAIL: partial def"; exit 1; fi
 echo "none"
 
-echo "== axioms"
+echo "== axioms, every theorem"
+$LAKE env lean scripts/AxiomsAll.lean
+
+echo "== axioms, the main theorems"
 OUT=$($LAKE env lean scripts/Axioms.lean 2>&1)
 python3 - "$OUT" <<'EOF'
 import re, sys

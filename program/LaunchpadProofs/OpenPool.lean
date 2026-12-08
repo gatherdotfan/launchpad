@@ -35,9 +35,6 @@ set_option linter.unusedSimpArgs false
 @[simp] theorem pubkeyCopy_bind {β : Type} {s : SvmState} (d q : Ptr) (f : Unit → SolanaM β) :
     (pubkeyCopy d q >>= f) s = f () (keyCopy s d q) := rfl
 
-@[simp] theorem load32_bind {β : Type} {s : SvmState} (p : Ptr) (f : UInt32 → SolanaM β) :
-    (rawLoadU32 p >>= f) s = f (s.readU32 p) s := rfl
-
 /-- What `checkVault` tests of a vault: a token account of the token program given, at least 165 bytes, of the
 mint, belonging to the authority, empty, with no delegate (its option tag 0), initialized (state 1), and no close
 authority (its option tag 0). -/
@@ -161,10 +158,6 @@ def walkOpen (s : SvmState) (pool : Ptr) : OpenAccounts :=
   let w := Spec.skipV s pool
   ⟨w 0, w 1, w 2, w 3, w 4, w 5, w 6, w 7, w 8, if s.readU8 (w 9) = 0xFF then w 9 else w 8, w 10⟩
 
-/-- Wrapped SOL's mint, `So11111111111111111111111111111111111111112`, as four little-endian words. -/
-def wsolKey : UInt64 × UInt64 × UInt64 × UInt64 :=
-  (0x8481abfe57889b06, 0x35c01846637f68fb, 0x553beb1adc39c4da, 0x0100000000f0a098)
-
 /-- What OpenPool checks of its accounts, all in the state it began in. -/
 structure OpenOk (s : SvmState) (progId : Ptr) (w : OpenAccounts) : Prop where
   nonDup : ∀ a ∈ [w.pool, w.auth, w.mintA, w.mintB, w.vaultA, w.vaultB, w.lpMint, w.sysProg, w.tokenProg, w.cfg],
@@ -197,12 +190,14 @@ def OpenLayout (s : SvmState) (pool : Ptr) : Prop :=
     pool.toNat + 8 ≤ (Spec.skipV s pool 1).toNat
 
 /-- The pool's record after an opening, from the state `t` the authority's allocation left, written in the order
-the program writes it: magic, bump, the two decimals, the LP fee from Config, the six addresses, the layout
+the program writes it: all of the record zero first (`zeroFill`, so every byte the list below leaves out is 0:
+the reserves, shares, fee ledgers and volume among them), then the magic, bump, the two decimals, the LP fee from Config, the six addresses, the layout
 version, the AMM phase, the kind (opened, not graduated), the LP and protocol fees from Config, no creator fee,
 and the locked shares. -/
 def openedPool (t : SvmState) (w : OpenAccounts) (bump decA decB : UInt8) : SvmState :=
   let d := w.pool + 88
-  let t1 := (((t.writeU64 d poolMagic).writeU8 (d + 8) bump).writeU8 (d + 9) decA).writeU8 (d + 10) decB
+  let t0 := zeroFill t d Launchpad.poolSize
+  let t1 := (((t0.writeU64 d poolMagic).writeU8 (d + 8) bump).writeU8 (d + 9) decA).writeU8 (d + 10) decB
   let lp := t1.readU16 (w.cfg + 88 + 282)
   let t2 := t1.writeU16 (d + 12) lp
   let t3 := keyCopy (keyCopy (keyCopy (keyCopy (keyCopy (keyCopy t2 (d + 16) (w.mintA + 8)) (d + 48) (w.mintB + 8))
@@ -302,6 +297,7 @@ theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {
   obtain ⟨et, VL⟩ := checkLpMint_ok h7; subst t7
   -- the record
   unfold storeU64 storeU8 storeU16 loadU16 at k8
+  simp only [memset_bind] at k8
   run_simp at k8
   simp only [pubkeyCopy_bind] at k8
   run_simp at k8

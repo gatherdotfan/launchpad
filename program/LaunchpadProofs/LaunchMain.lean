@@ -115,7 +115,7 @@ structure Launched (s t : SvmState) (l : Launch) (bump : UInt8) : Prop where
   launches : (t.readU64 (l.cfg + 88 + 352)).toNat = (s.readU64 (l.cfg + 88 + 352)).toNat + 1
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat →
     (x.toNat < l.mint.toNat + 72 ∨ l.mint.toNat + 88 + 234 + 10240 ≤ x.toNat) →
-    (x.toNat < l.pool.toNat + 88 ∨ l.pool.toNat + 88 + 328 ≤ x.toNat) →
+    (x.toNat < l.pool.toNat + 88 ∨ l.pool.toNat + 88 + 512 ≤ x.toNat) →
     Outside x (l.vaultA + 152) → Outside x (l.cfg + 88 + 352) → t.mem x = s.mem x
   clock : t.unixTimestamp = s.unixTimestamp ∧ t.slot = s.slot
   handler : t.cpiHandler = s.cpiHandler
@@ -123,79 +123,6 @@ structure Launched (s t : SvmState) (l : Launch) (bump : UInt8) : Prop where
 
 theorem sub_toNat' {a b : UInt64} (h : b.toNat ≤ a.toNat) : (a - b).toNat + b.toNat = a.toNat := by
   rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr h)]; omega
-
-/-- A `PoolRecord` carries over to states agreeing with these on what it reads: the seven keys and Config's
-parameters in the state before, the record in the state after. -/
-theorem PoolRecord.transport {s s2 t t2 : SvmState} {d c : Ptr} {bump : UInt8}
-    {mint wsolMint vaultA vaultB lpMint auth creator : Ptr} {slot : UInt64}
-    (hd : d.toNat + 2 ^ 20 < 2 ^ 64) (hc : c.toNat + 2 ^ 20 < 2 ^ 64)
-    (q1 : mint.toNat + 2 ^ 20 < 2 ^ 64) (q2 : wsolMint.toNat + 2 ^ 20 < 2 ^ 64) (q3 : vaultA.toNat + 2 ^ 20 < 2 ^ 64)
-    (q4 : vaultB.toNat + 2 ^ 20 < 2 ^ 64) (q5 : lpMint.toNat + 2 ^ 20 < 2 ^ 64) (q6 : auth.toNat + 2 ^ 20 < 2 ^ 64)
-    (q7 : creator.toNat + 2 ^ 20 < 2 ^ 64)
-    (hK : ∀ a ∈ [mint, wsolMint, vaultA, vaultB, lpMint, auth, creator], ∀ x : UInt64, a.toNat + 8 ≤ x.toNat →
-      x.toNat < a.toNat + 40 → s2.mem x = s.mem x)
-    (hC : ∀ x : UInt64, c.toNat + 272 ≤ x.toNat → x.toNat < c.toNat + 296 → s2.mem x = s.mem x)
-    (hT : ∀ x : UInt64, d.toNat ≤ x.toNat → x.toNat < d.toNat + 328 → t2.mem x = t.mem x)
-    (R : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator slot) :
-    PoolRecord s2 t2 d c bump mint wsolMint vaultA vaultB lpMint auth creator slot := by
-  simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at hK
-  obtain ⟨k1, k2, k3, k4, k5, k6, k7⟩ := hK
-  have hD : ∀ o : UInt64, o.toNat ≤ 1024 → (d + o).toNat = d.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have hCc : ∀ o : UInt64, o.toNat ≤ 1024 → (c + o).toNat = c.toNat + o.toNat := fun o ho => by
-    rw [UInt64.toNat_add]; omega
-  have kk : ∀ a : Ptr, a.toNat + 2 ^ 20 < 2 ^ 64 → (∀ x : UInt64, a.toNat + 8 ≤ x.toNat → x.toNat < a.toNat + 40 →
-      s2.mem x = s.mem x) → key s2 (a + 8) = key s (a + 8) := fun a ha h =>
-    key_frame (by rw [UInt64.toNat_add]; simp; omega) fun x h1 h2 => h x (by rw [UInt64.toNat_add] at h1; simp at h1; omega)
-      (by rw [UInt64.toNat_add] at h2; simp at h2; omega)
-  have tk : ∀ o : UInt64, o.toNat + 32 ≤ 328 → key t2 (d + o) = key t (d + o) := fun o ho =>
-    key_frame (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
-      (by rw [hD o (by omega)] at h2; omega)
-  have t64 : ∀ o : UInt64, o.toNat + 8 ≤ 328 → t2.readU64 (d + o) = t.readU64 (d + o) := fun o ho =>
-    rd_of (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
-      (by rw [hD o (by omega)] at h2; omega)
-  have t16 : ∀ o : UInt64, o.toNat + 2 ≤ 328 → t2.readU16 (d + o) = t.readU16 (d + o) := fun o ho =>
-    rd16_of (by rw [hD o (by omega)]; omega) fun x h1 h2 => hT x (by rw [hD o (by omega)] at h1; omega)
-      (by rw [hD o (by omega)] at h2; omega)
-  have t8 : ∀ o : UInt64, o.toNat < 328 → t2.mem (d + o) = t.mem (d + o) := fun o ho =>
-    hT _ (by rw [hD o (by omega)]; omega) (by rw [hD o (by omega)]; omega)
-  have c16 : ∀ o : UInt64, 272 ≤ o.toNat → o.toNat + 2 ≤ 296 → s2.readU16 (c + o) = s.readU16 (c + o) := fun o h1 h2 =>
-    rd16_of (by rw [hCc o (by omega)]; omega) fun x a b => hC x (by rw [hCc o (by omega)] at a; omega)
-      (by rw [hCc o (by omega)] at b; omega)
-  have c64 : s2.readU64 (c + 288) = s.readU64 (c + 288) :=
-    rd_of (by rw [hCc 288 (by decide)]; simp; omega) fun x a b => hC x (by rw [hCc 288 (by decide)] at a; simp at a; omega)
-      (by rw [hCc 288 (by decide)] at b; simp at b; omega)
-  obtain ⟨f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24,
-    f25, f26, f27, f28⟩ := R
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · rw [← f1, ← UInt64.add_zero d, t64 0 (by decide)]
-  · rw [← f2, t8 8 (by decide)]
-  · rw [← f3, t8 9 (by decide)]
-  · rw [← f4, t8 10 (by decide)]
-  · rw [← f5, t16 12 (by decide)]
-  · rw [tk 16 (by decide), f6, kk mint q1 k1]
-  · rw [tk 48 (by decide), f7, kk wsolMint q2 k2]
-  · rw [tk 80 (by decide), f8, kk vaultA q3 k3]
-  · rw [tk 112 (by decide), f9, kk vaultB q4 k4]
-  · rw [tk 144 (by decide), f10, kk lpMint q5 k5]
-  · rw [tk 176 (by decide), f11, kk auth q6 k6]
-  · rw [← f12, t64 208 (by decide)]
-  · rw [← f13, t64 216 (by decide)]
-  · rw [← f14, t64 232 (by decide)]
-  · rw [t64 240 (by decide), f15, c64]
-  · rw [← f16, t8 256 (by decide)]
-  · rw [← f17, t8 257 (by decide)]
-  · rw [← f18, t8 258 (by decide)]
-  · rw [t16 260 (by decide), f19, c16 272 (by decide) (by decide)]
-  · rw [t16 262 (by decide), f20, c16 274 (by decide) (by decide)]
-  · rw [t16 264 (by decide), f21, c16 276 (by decide) (by decide)]
-  · rw [t16 266 (by decide), f22, c16 278 (by decide) (by decide)]
-  · rw [t16 268 (by decide), f23, c16 282 (by decide) (by decide)]
-  · rw [t16 270 (by decide), f24, c16 284 (by decide) (by decide)]
-  · rw [t16 272 (by decide), f25, c16 286 (by decide) (by decide)]
-  · rw [tk 280 (by decide), f26, kk creator q7 k7]
-  · rw [← f27, t64 312 (by decide)]
-  · rw [t64 320 (by decide), f28, c64]
 
 /-- A curve buy's result carries over the event the launch logs after it: only the logs change. -/
 theorem Bought.logs {s s1 : SvmState} {t : Trade} {g m e o n l f c b r : UInt64} {lg : List String}
@@ -223,7 +150,7 @@ def LaunchDone (s s' : SvmState) (l : Launch) (progId ixPtr ixLen : Ptr) : Prop 
 its data; the pool's record; the token vault's balance. -/
 def LFar (mint pool vaultA x : Ptr) : Prop :=
   (x.toNat < mint.toNat + 72 ∨ mint.toNat + 88 + 234 + 10240 ≤ x.toNat) ∧
-  (x.toNat < pool.toNat + 88 ∨ pool.toNat + 88 + 328 ≤ x.toNat) ∧
+  (x.toNat < pool.toNat + 88 ∨ pool.toNat + 88 + 512 ≤ x.toNat) ∧
   (x.toNat < vaultA.toNat + 152 ∨ vaultA.toNat + 160 ≤ x.toNat)
 
 /-- The mint's bytes from its decimals to the end of its first 234: a launch leaves them as they were. -/
@@ -453,11 +380,11 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
   have e_cl : (a7 + 88 + 352).toNat = a7.toNat + 440 := by lin
   have F9 : ∀ x : UInt64, (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = t8.mem x :=
     fun x hx => by rw [← eT9]; exact mw64 (by rw [e_cl]; exact hx) (by lin)
-  have F69 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a2.toNat + 88 ∨ a2.toNat + 416 ≤ x.toNat) →
+  have F69 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a2.toNat + 88 ∨ a2.toNat + 600 ≤ x.toNat) →
       (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = t6.mem x := fun x hx h1 h2 =>
     (F9 x h2).trans ((PW.frame x (by rw [e_d]; omega)).trans (SO7.2.2 x (by omega)))
   have F59 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 88 ∨ a1.toNat + 124 ≤ x.toNat) →
-      (x.toNat < a2.toNat + 88 ∨ a2.toNat + 416 ≤ x.toNat) →
+      (x.toNat < a2.toNat + 88 ∨ a2.toNat + 600 ≤ x.toNat) →
       (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = t5.mem x := fun x hx h0 h1 h2 => by
     rw [F69 x hx h1 h2, R6 x (by omega)]; exact ite_eq_right_iff.mpr (fun hh => absurd hh (by omega))
   have G9 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) →

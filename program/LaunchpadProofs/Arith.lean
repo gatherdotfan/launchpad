@@ -164,6 +164,112 @@ theorem curveSellStep_stack {x y realSol tokens g : UInt64} {s s' : SvmState} (h
   obtain ⟨-, rfl⟩ := pure_ok k4
   exact ⟨o3, l3⟩
 
+/-! ## A pool's first shares: `⌊√(a·b)⌋` -/
+
+/-- Newton's loop: whatever it returns, it left the state `StackOnly`, at most 8 bytes of stack a step. -/
+theorem sqrtLoop_stack : ∀ (n : Nat) (a b y fuel r : UInt64) (s s' : SvmState), fuel.toNat = n →
+    8 * n ≤ s.stackSp.toNat → sqrtLoop a b y fuel s = .ok r s' →
+    StackOnly s s' ∧ s.stackSp.toNat ≤ s'.stackSp.toNat + 8 * n := by
+  intro n
+  induction n with
+  | zero =>
+    intro a b y fuel r s s' hf _ h
+    have f0 : fuel = 0 := UInt64.toNat_inj.mp (by rw [hf]; rfl)
+    rw [sqrtLoop] at h; simp only [f0, dite_true] at h
+    obtain ⟨-, rfl⟩ := pure_ok h; exact ⟨StackOnly.refl _, by omega⟩
+  | succ n ih =>
+    intro a b y fuel r s s' hf hsp h
+    have f0 : ¬ fuel = 0 := fun e => by rw [e] at hf; simp at hf
+    rw [sqrtLoop] at h; simp only [f0, dite_false] at h
+    obtain ⟨q, s1, h1, k1⟩ := bind_ok h
+    obtain ⟨o1, l1⟩ := mulDiv64_stack (by omega) h1
+    split at k1
+    · obtain ⟨-, rfl⟩ := pure_ok k1; exact ⟨o1, by omega⟩
+    · have hf' : (fuel - 1).toNat = n := by
+        rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by simp; omega))]; simp; omega
+      obtain ⟨o2, l2⟩ := ih _ _ _ _ _ _ _ hf' (by omega) k1
+      exact ⟨o1.trans o2, by omega⟩
+
+/-- `sqrtProduct`, as a state change: `StackOnly`, at most 656 bytes of stack (82 multiply-and-divides). -/
+theorem sqrtProduct_stack {a b r : UInt64} {s s' : SvmState} (hsp : 656 ≤ s.stackSp.toNat)
+    (h : sqrtProduct a b s = .ok r s') : StackOnly s s' ∧ s.stackSp.toNat ≤ s'.stackSp.toNat + 656 := by
+  unfold sqrtProduct at h
+  split at h
+  · obtain ⟨-, rfl⟩ := pure_ok h; exact ⟨StackOnly.refl _, by omega⟩
+  · obtain ⟨y, s1, h1, k1⟩ := bind_ok h
+    obtain ⟨o1, l1⟩ := sqrtLoop_stack 80 _ _ _ _ _ _ _ rfl (by omega) h1
+    obtain ⟨_, s2, h2, k2⟩ := bind_ok k1; obtain ⟨-, rfl⟩ := require_ok h2
+    obtain ⟨q, s3, h3, k3⟩ := bind_ok k2
+    obtain ⟨o3, l3⟩ := mulDiv64_stack (by have := o1.2.1; omega) h3
+    obtain ⟨_, s4, h4, k4⟩ := bind_ok k3; obtain ⟨-, rfl⟩ := require_ok h4
+    split at k4
+    · obtain ⟨_, s5, h5, k5⟩ := bind_ok k4
+      obtain ⟨o5, l5⟩ := mulDiv64_stack (by have := o3.2.1; omega) h5
+      obtain ⟨_, s6, h6, k6⟩ := bind_ok k5
+      obtain ⟨-, rfl⟩ := require_ok h6
+      obtain ⟨-, rfl⟩ := pure_ok k6
+      exact ⟨(o1.trans o3).trans o5, by omega⟩
+    · obtain ⟨-, rfl⟩ := pure_ok k4
+      exact ⟨o1.trans o3, by omega⟩
+
+/-- `sqrtProduct`'s result is `⌊√(a·b)⌋`: `r² ≤ a·b < (r+1)²`, over the natural numbers (Layer 1). The
+program checks both inequalities before it returns, so this does not rest on how fast Newton's method
+converges. -/
+theorem sqrtProduct_ok {a b r : UInt64} {s s' : SvmState} (hsp : 656 ≤ s.stackSp.toNat)
+    (h : sqrtProduct a b s = .ok r s') :
+    r.toNat * r.toNat ≤ a.toNat * b.toNat ∧ a.toNat * b.toNat < (r.toNat + 1) * (r.toNat + 1) := by
+  unfold sqrtProduct at h
+  split at h
+  · obtain ⟨rfl, -⟩ := pure_ok h
+    rename_i hz
+    have : a.toNat = 0 ∨ b.toNat = 0 := by
+      simp only [Bool.or_eq_true, beq_iff_eq] at hz
+      rcases hz with e | e
+      · left; rw [e]; rfl
+      · right; rw [e]; rfl
+    rcases this with e | e <;> rw [e] <;> simp
+  · obtain ⟨y, s1, h1, k1⟩ := bind_ok h
+    obtain ⟨o1, l1⟩ := sqrtLoop_stack 80 _ _ _ _ _ _ _ rfl (by omega) h1
+    obtain ⟨_, s2, h2, k2⟩ := bind_ok k1; obtain ⟨hy, rfl⟩ := require_ok h2
+    obtain ⟨q, s3, h3, k3⟩ := bind_ok k2
+    obtain ⟨-, hq, -⟩ := Launchpad.Verify.mulDiv64_ok 8 (by have := o1.2.1; omega) (by omega) h3
+    have o3 := (mulDiv64_stack (by have := o1.2.1; omega) h3)
+    obtain ⟨_, s4, h4, k4⟩ := bind_ok k3; obtain ⟨hqy, rfl⟩ := require_ok h4
+    have hy0 : 0 < y.toNat := by
+      have := UInt64.lt_iff_toNat_lt.mp (by simpa using hy); simpa using this
+    have hqy' : y.toNat ≤ q.toNat := UInt64.le_iff_toNat_le.mp (by simpa using hqy)
+    -- y² ≤ ab: ⌊ab/y⌋ ≥ y
+    have lo : y.toNat * y.toNat ≤ a.toNat * b.toNat := by
+      rw [hq] at hqy'
+      have := (Nat.le_div_iff_mul_le hy0).mp hqy'
+      simpa [Nat.mul_comm] using this
+    have ha := a.toNat_lt; have hb := b.toNat_lt
+    split at k4
+    · rename_i hmax
+      have hmax' : y.toNat < 2 ^ 64 - 1 := by
+        have := UInt64.lt_iff_toNat_lt.mp hmax; simpa using this
+      obtain ⟨q2, s5, h5, k5⟩ := bind_ok k4
+      obtain ⟨-, hq2, -⟩ := Launchpad.Verify.mulDiv64_ok 8 (by have := o3.1.2.1; omega) (by omega) h5
+      obtain ⟨_, s6, h6, k6⟩ := bind_ok k5
+      obtain ⟨hlt, rfl⟩ := require_ok h6
+      obtain ⟨rfl, -⟩ := pure_ok k6
+      have e1 : (y + 1).toNat = y.toNat + 1 := by rw [UInt64.toNat_add]; simp; omega
+      have hlt' : q2.toNat < y.toNat + 1 := by
+        have := UInt64.lt_iff_toNat_lt.mp (by simpa using hlt); rw [e1] at this; exact this
+      rw [hq2, e1] at hlt'
+      refine ⟨lo, ?_⟩
+      have := (Nat.div_lt_iff_lt_mul (by omega)).mp hlt'
+      simpa [Nat.mul_comm] using this
+    · rename_i hmax
+      have hmax' : y.toNat = 2 ^ 64 - 1 := by
+        have := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp hmax); simp at this; have := y.toNat_lt; omega
+      obtain ⟨rfl, -⟩ := pure_ok k4
+      refine ⟨lo, ?_⟩
+      rw [hmax']
+      have : a.toNat * b.toNat ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) := Nat.mul_le_mul (by omega) (by omega)
+      have h2 : (2 ^ 64 - 1) * (2 ^ 64 - 1) < (2 ^ 64 - 1 + 1) * (2 ^ 64 - 1 + 1) := by decide
+      omega
+
 /-! ## The clock and the surcharge -/
 
 theorem currentSlot_ok {s s' : SvmState} {v : UInt64} (hsp : 48 ≤ s.stackSp.toNat)

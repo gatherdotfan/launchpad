@@ -85,8 +85,8 @@ theorem entrypoint_updateParams {s s' : SvmState} {u : Unit}
   exact ⟨hn, g0, g1, g2, g3⟩
 
 /-- SetLeanPool: the admin's checks; the third account is a pool of this program's, of LEAN (the mint Config
-records) and already an AMM pool; Config had no LEAN pool; and the only change is the pool's address, recorded
-in Config. -/
+records) against wSOL, already an AMM pool; its key is not all zeros (so the slot is filled) and not the
+keeper's; Config had no LEAN pool; and the only change is the pool's address, recorded in Config. -/
 theorem setLeanPool_ok {a0 progId : Ptr} {s s' : SvmState} {u : Unit}
     (h : setLeanPool a0 progId s = .ok u s') :
     let cfg := Spec.nextAcc s a0
@@ -94,7 +94,9 @@ theorem setLeanPool_ok {a0 progId : Ptr} {s s' : SvmState} {u : Unit}
     AdminOk s a0 progId ∧ s.readU8 pool = 0xFF ∧ PoolRead s pool progId ∧
     s.readU64 (cfg + 88 + 144) = 0 ∧ s.readU64 (cfg + 88 + 152) = 0 ∧
     s.readU64 (cfg + 88 + 160) = 0 ∧ s.readU64 (cfg + 88 + 168) = 0 ∧
-    key s (pool + 88 + 16) = key s (cfg + 88 + 112) ∧ s.readU8 (pool + 88 + 257) = phaseAmm ∧
+    key s (pool + 88 + 16) = key s (cfg + 88 + 112) ∧ key s (pool + 88 + 48) = wsolKey ∧
+    s.readU8 (pool + 88 + 257) = phaseAmm ∧ key s (pool + 8) ≠ (0, 0, 0, 0) ∧
+    key s (cfg + 88 + 48) ≠ key s (pool + 8) ∧
     s' = keyCopy s (cfg + 88 + 144) (pool + 8) := by
   unfold setLeanPool at h
   obtain ⟨cfg, s1, h1, h⟩ := bind_ok h
@@ -105,38 +107,33 @@ theorem setLeanPool_ok {a0 progId : Ptr} {s s' : SvmState} {u : Unit}
   obtain ⟨hnd, h⟩ := h
   obtain ⟨_, s2, h2, h⟩ := bind_ok h
   obtain ⟨rfl, hp⟩ := checkPoolRead_ok h2
+  unfold isWsol keyIs loadU64 at h
   run_simp at h
-  simp only [ite_err_ok, SvmStep.ok.injEq, Bool.and_eq_true, beq_iff_eq, UInt64.reduceAdd, cLeanPool, cLeanMint, Launchpad.offMintA, offPhase,
-    phaseAmm, UInt64.add_zero] at h
-  obtain ⟨⟨⟨⟨z0, z1⟩, z2⟩, z3⟩, hm, hph, -, rfl⟩ := h
-  exact ⟨hadm, hnd, hp, z0, z1, z2, z3, hm, hph, rfl⟩
+  simp only [ite_err_ok, SvmStep.ok.injEq, Bool.and_eq_true, beq_iff_eq, UInt64.reduceAdd, cLeanPool, cLeanMint,
+    Launchpad.offMintA, Launchpad.offMintB, offPhase, cKeeper, phaseAmm, UInt64.add_zero, Bool.not_eq_true',
+    Bool.and_eq_false_iff, decide_eq_false_iff_not] at h
+  obtain ⟨⟨⟨⟨z0, z1⟩, z2⟩, z3⟩, hm, ⟨⟨⟨w0, w1⟩, w2⟩, w3⟩, hph, hz, hk, -, rfl⟩ := h
+  refine ⟨hadm, hnd, hp, z0, z1, z2, z3, hm, by simp only [key, wsolKey, w0, w1, w2, w3], hph, ?_, hk, rfl⟩
+  intro e
+  simp only [key, Prod.mk.injEq] at e
+  obtain ⟨e0, e1, e2, e3⟩ := e
+  simp only [e0, e1, e2, e3, beq_self_eq_true, Bool.true_and, Bool.and_true] at hz
+  simp_all
 
-/-- What `checkWsolAccount` tests: an SPL Token account (owned by the token program, at least 165 bytes) of
-wrapped SOL. -/
-structure WsolAccount (s : SvmState) (a : Ptr) : Prop where
-  owner : key s (a + 40) = tokenProgramKey
-  len : 165 ≤ s.readU64 (a + 80)
-  mint : key s (a + 88) = (0x8481abfe57889b06, 0x35c01846637f68fb, 0x553beb1adc39c4da, 0x0100000000f0a098)
-
-theorem checkWsolAccount_ok {a : Ptr} {s s' : SvmState} {u : Unit} (h : checkWsolAccount a s = .ok u s') :
-    s' = s ∧ WsolAccount s a := by
-  unfold checkWsolAccount isWsol keyIs AccountView.ownerPtr AccountView.dataLen AccountView.dataPtr loadU64 at h
-  run_simp at h
-  simp only [ite_err_ok, SvmStep.ok.injEq, Bool.and_eq_true, beq_iff_eq, UInt64.add_zero] at h
-  obtain ⟨⟨⟨⟨o0, o1⟩, o2⟩, o3⟩, hl, ⟨⟨⟨m0, m1⟩, m2⟩, m3⟩, -, rfl⟩ := h
-  exact ⟨rfl, by simp only [key, tokenProgramKey, o0, o1, o2, o3], hl, by simp only [key, m0, m1, m2, m3]⟩
 
 /-- SetRole: the admin's checks; a third account, not a duplicate; and, by the instruction's second byte, the
-third account's address becomes Config's keeper (0) or admin (1), or, if it is a wSOL token account, its
-treasury (2). Nothing else changes. -/
+third account's address becomes Config's keeper (0, if it is not Config's LEAN pool) or admin (1), or, if it is
+a wSOL token account other than Config's buyback vault, its treasury (2). Nothing else changes. -/
 theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
     (h : setRole a0 progId ixPtr ixLen s = .ok u s') :
     let cfg := Spec.nextAcc s a0
     let target := Spec.nextAcc s cfg
     2 ≤ ixLen ∧ AdminOk s a0 progId ∧ s.readU8 target = 0xFF ∧
-    ((s.readU8 (ixPtr + 1) = 0 ∧ s' = keyCopy s (cfg + 88 + 48) (target + 8)) ∨
+    ((s.readU8 (ixPtr + 1) = 0 ∧ key s (cfg + 88 + 144) ≠ key s (target + 8) ∧
+       s' = keyCopy s (cfg + 88 + 48) (target + 8)) ∨
      (s.readU8 (ixPtr + 1) = 1 ∧ s' = keyCopy s (cfg + 88 + 16) (target + 8)) ∨
-     (s.readU8 (ixPtr + 1) = 2 ∧ WsolAccount s target ∧ s' = keyCopy s (cfg + 88 + 80) (target + 8))) := by
+     (s.readU8 (ixPtr + 1) = 2 ∧ WsolAccount s target ∧ key s (cfg + 88 + 176) ≠ key s (target + 8) ∧
+       s' = keyCopy s (cfg + 88 + 80) (target + 8))) := by
   unfold setRole at h
   simp only [require_bind, decide_eq_true_eq] at h
   obtain ⟨hl, h⟩ := ite_err_ok.mp h
@@ -150,8 +147,9 @@ theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u
   refine ⟨hl, hadm, hnd, ?_⟩
   generalize s1.readU8 (ixPtr + 1) = w at h ⊢
   by_cases w0 : w = 0
-  · subst w0; simp only [beq_self_eq_true, ite_true, pubkeyCopy_run, SvmStep.ok.injEq, cKeeper] at h
-    exact Or.inl ⟨rfl, h.2.symm⟩
+  · subst w0; simp only [beq_self_eq_true, ite_true, pubkeyEq_bind, require_bind, pubkeyCopy_run,
+      SvmStep.ok.injEq, cKeeper, cLeanPool, ite_err_ok, Bool.not_eq_true', decide_eq_false_iff_not] at h
+    exact Or.inl ⟨rfl, h.1, h.2.2.symm⟩
   by_cases w1 : w = 1
   · subst w1; simp (config := { decide := true }) only [beq_self_eq_true, ite_true, ite_false, pubkeyCopy_run,
       SvmStep.ok.injEq, cAdmin] at h
@@ -160,8 +158,9 @@ theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u
   · subst w2; simp (config := { decide := true }) only [beq_self_eq_true, ite_true, ite_false] at h
     obtain ⟨_, s2, h2, h⟩ := bind_ok h
     obtain ⟨rfl, hw⟩ := checkWsolAccount_ok h2
-    simp only [pubkeyCopy_run, SvmStep.ok.injEq, cTreasury] at h
-    exact Or.inr (Or.inr ⟨rfl, hw, h.2.symm⟩)
+    simp only [pubkeyEq_bind, require_bind, pubkeyCopy_run, SvmStep.ok.injEq, cTreasury, cBuybackVault, ite_err_ok,
+      Bool.not_eq_true', decide_eq_false_iff_not] at h
+    exact Or.inr (Or.inr ⟨rfl, hw, h.1, h.2.2.symm⟩)
   have n0 : (w == 0) = false := by simpa using w0
   have n1 : (w == 1) = false := by simpa using w1
   have n2 : (w == 2) = false := by simpa using w2
@@ -176,7 +175,9 @@ theorem entrypoint_setLeanPool {s s' : SvmState} {u : Unit}
     PoolRead s (acc s 2) (progIdOf s) ∧
     s.readU64 (acc s 1 + 88 + 144) = 0 ∧ s.readU64 (acc s 1 + 88 + 152) = 0 ∧
     s.readU64 (acc s 1 + 88 + 160) = 0 ∧ s.readU64 (acc s 1 + 88 + 168) = 0 ∧
-    key s (acc s 2 + 88 + 16) = key s (acc s 1 + 88 + 112) ∧ s.readU8 (acc s 2 + 88 + 257) = phaseAmm ∧
+    key s (acc s 2 + 88 + 16) = key s (acc s 1 + 88 + 112) ∧ key s (acc s 2 + 88 + 48) = wsolKey ∧
+    s.readU8 (acc s 2 + 88 + 257) = phaseAmm ∧ key s (acc s 2 + 8) ≠ (0, 0, 0, 0) ∧
+    key s (acc s 1 + 88 + 48) ≠ key s (acc s 2 + 8) ∧
     s' = keyCopy s (acc s 1 + 88 + 144) (acc s 2 + 8) := by
   entry_intro h hop s hlen hn
   have g := setLeanPool_ok h
@@ -190,9 +191,10 @@ accounts (admin, Config, the new holder of the role). -/
 theorem entrypoint_setRole {s s' : SvmState} {u : Unit}
     (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 2) :
     nAcc s = 3 ∧ 2 ≤ s.readU64 (ixAt s) ∧ AdminOk s (acc s 0) (progIdOf s) ∧ s.readU8 (acc s 2) = 0xFF ∧
-    ((s.readU8 (ixAt s + 8 + 1) = 0 ∧ s' = keyCopy s (acc s 1 + 88 + 48) (acc s 2 + 8)) ∨
+    ((s.readU8 (ixAt s + 8 + 1) = 0 ∧ key s (acc s 1 + 88 + 144) ≠ key s (acc s 2 + 8) ∧
+       s' = keyCopy s (acc s 1 + 88 + 48) (acc s 2 + 8)) ∨
      (s.readU8 (ixAt s + 8 + 1) = 1 ∧ s' = keyCopy s (acc s 1 + 88 + 16) (acc s 2 + 8)) ∨
-     (s.readU8 (ixAt s + 8 + 1) = 2 ∧ WsolAccount s (acc s 2) ∧
+     (s.readU8 (ixAt s + 8 + 1) = 2 ∧ WsolAccount s (acc s 2) ∧ key s (acc s 1 + 88 + 176) ≠ key s (acc s 2 + 8) ∧
       s' = keyCopy s (acc s 1 + 88 + 80) (acc s 2 + 8))) := by
   entry_intro h hop s hlen hn
   have g := setRole_ok h

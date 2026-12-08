@@ -38,29 +38,32 @@ In a curve, reserve A is the tokens still for sale, reserve B the real SOL; the 
 ## Instructions (first byte)
 
     0  InitConfig        [0, config bump, global auth bump]
-                         authority (S,W), config (W), program, program data, global authority, wSOL mint,
+                         authority (S,W), config (W), program, program data, global authority (W), wSOL mint,
                          buyback vault, LEAN mint, burn account, treasury, keeper, system, token, token-2022
     1  UpdateParams      [1, 8 × u16 bps (as Config 272..288), graduation SOL u64, max buyback u64]
                          admin (S), config (W)
     2  Set               [2, what (0 keeper, 1 admin, 2 treasury)]      admin (S), config (W), new
+                         (the new holder cannot be the signing admin itself: it is a distinct account)
     3  SetLeanPool       [3]                                            admin (S), config (W), pool
     4  Launch            [4, bump, dev buy u64, dev min out u64, name len, symbol len, uri len, name, symbol, uri]
-                         creator (S,W), mint (W), pool (S,W), authority, token vault (W), SOL vault (W),
-                         LP mint, config (W), wSOL mint, system, token, token-2022, creator's token (W),
-                         creator's wSOL (W)
+                         creator (S), mint (W), pool (S,W), authority (W), token vault (W), SOL vault (W),
+                         LP mint, config (W), wSOL mint, system, token, token-2022, the account the creator's
+                         tokens go to (W), creator's wSOL (W) (the last two and the SOL vault are written only
+                         by a creator buy)
     5  CurveBuy          [5, SOL in u64, min tokens u64]
     6  CurveSell         [6, tokens u64, min SOL u64]
                          user (S), pool (W), authority, mint, wSOL mint, token vault (W), SOL vault (W),
                          user's token (W), user's wSOL (W), token-2022, token
     7  Graduate          [7]                                            pool (W), config (W)
     8  OpenPool          [8, bump]
-                         pool (S,W), authority, mint A, wSOL mint, vault A, vault B, LP mint, system,
-                         token, token program of A, config
+                         pool (S,W), authority (W), mint A, wSOL mint, vault A, vault B, LP mint, system,
+                         token, token program of A (or a duplicate of token), config
     9  Deposit           [9, max A, max B, min shares]    as lean-amm's (14 accounts)
     10 Withdraw          [10, shares, min A, min B]        as lean-amm's
     11 Swap              [11, direction (0: tokens for SOL, 1: SOL for tokens), amount in, min out]
                          user (S), pool (W), authority, mint A, wSOL mint, vault A (W), vault B (W),
-                         user's A (W), user's wSOL (W), token program of A, token
+                         user's A (W), user's wSOL (W), token program of A, token (or a duplicate of
+                         the token program of A, when both are SPL Token)
     12 Sweep             [12]  pool (W), authority, wSOL mint, SOL vault (W), config (W), buyback vault (W),
                          treasury (W), token
     13 ClaimCreatorFees  [13]  creator (S), pool (W), authority, wSOL mint, SOL vault (W), creator's wSOL (W),
@@ -77,7 +80,7 @@ Events are logged with `sol_log_64`, first value the event: 1 launch, 2 trade, 3
 open LeanSVM
 open LeanSVM.Math
 open LeanSVM.CPI
-open LeanAmm (nextDistinct requireRecorded checkMint checkVault checkLpMint tokenProgramAt firstShares
+open LeanAmm (nextDistinct requireRecorded checkMint checkVault checkLpMint tokenProgramAt
   swapStep depositStep withdrawStep tagAuth locked)
 
 namespace Launchpad
@@ -285,6 +288,44 @@ def curveSellStep (x y realSol tokens : UInt64) : SolanaM UInt64 := do
   SolanaM.require (gross > 0 && gross <= realSol) Err.insufficientFunds
   return gross
 
+/-- Newton's method for `⌊√(a·b)⌋` from `y`: `⌊(y + ⌊a·b/y⌋)/2⌋` (a sum that cannot wrap), until it stops
+falling. -/
+def sqrtLoop (a b y : UInt64) (fuel : UInt64) : SolanaM UInt64 := do
+  if h : fuel = 0 then
+    return y
+  else
+    let q ← mulDiv64 a b y
+    let next := y / 2 + q / 2 + (y % 2 + q % 2) / 2
+    if next >= y then
+      return y
+    else
+      sqrtLoop a b next (fuel - 1)
+termination_by fuel.toNat
+decreasing_by
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hpos : 0 < fuel.toNat := by
+    have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+    omega
+  change (fuel - 1).toNat < fuel.toNat
+  rw [UInt64.toNat_sub_of_le, h1]
+  · omega
+  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+/-- A pool's first shares: `⌊√(a·b)⌋` exactly, though `a·b` need not fit in 64 bits. Newton's method from
+`(⌊√a⌋+1)(⌊√b⌋+1)`, above the root; then checked, `y² ≤ a·b < (y+1)²` (as `⌊a·b/y⌋ ≥ y` and
+`⌊a·b/(y+1)⌋ < y+1`), so the result does not rest on how fast the method converges. -/
+@[noinline] def sqrtProduct (a b : UInt64) : SolanaM UInt64 := do
+  if a == 0 || b == 0 then return 0
+  let ga := isqrt64 a + 1
+  let gb := isqrt64 b + 1
+  let g := if ga >= 0x100000000 && gb >= 0x100000000 then 0xFFFFFFFFFFFFFFFF else ga * gb
+  let y ← sqrtLoop a b g 80
+  SolanaM.require (y > 0) Err.arithmeticOverflow
+  SolanaM.require ((← mulDiv64 a b y) >= y) Err.arithmeticOverflow
+  if y < 0xFFFFFFFFFFFFFFFF then
+    SolanaM.require ((← mulDiv64 a b (y + 1)) < y + 1) Err.arithmeticOverflow
+  return y
+
 /-! ## Checks -/
 
 @[noinline] def checkConfig (cfg : AccountView) (progId : Ptr) : SolanaM Unit := do
@@ -308,11 +349,12 @@ def curveSellStep (x y realSol tokens : UInt64) : SolanaM UInt64 := do
 @[noinline] def requireInConfig (cfg acc : AccountView) (off : UInt64) : SolanaM Unit := do
   SolanaM.require (← pubkeyEq (AccountView.dataPtr cfg + off) (AccountView.keyPtr acc)) (Err.custom 16)
 
-/-- A wSOL token account (of the SPL Token program). -/
+/-- An initialized wSOL token account (of the SPL Token program). -/
 @[noinline] def checkWsolAccount (acc : AccountView) : SolanaM Unit := do
   SolanaM.require (← keyIs (AccountView.ownerPtr acc) TOKEN_PROG_W0 TOKEN_PROG_W1 TOKEN_PROG_W2 TOKEN_PROG_W3) Err.illegalOwner
   SolanaM.require ((← AccountView.dataLen acc) >= 165) Err.invalidAccountData
   SolanaM.require (← isWsol (AccountView.dataPtr acc)) (Err.custom 10)
+  SolanaM.require ((← loadU8 (AccountView.dataPtr acc) 108) == 1) Err.uninitializedAccount
 
 /-- The token amount of a token account (either program). -/
 @[inline] def tokenAmount (acc : AccountView) : SolanaM UInt64 :=
@@ -532,7 +574,8 @@ only once. -/
   SolanaM.require ((← loadU32 dd 0) == 3) (Err.custom 8)
   SolanaM.require ((← loadU8 dd 12) == 1) (Err.custom 8)
   SolanaM.require (← pubkeyEq (dd + 13) (AccountView.keyPtr authority)) (Err.custom 8)
-  -- Config at ["config", bump]: the allocation succeeds only once
+  -- Config at ["config", bump]: not a signer, so only the seeds can sign for it; the allocation succeeds only once
+  SolanaM.require (!(← AccountView.isSigner cfg)) Err.invalidArgument
   let bump ← loadU8 ixPtr 1
   let authBump ← loadU8 ixPtr 2
   createConfig sysProg cfg progId bump
@@ -540,6 +583,8 @@ only once. -/
   SolanaM.require (!(← AccountView.isSigner gauth)) Err.invalidArgument
   systemAllocateSigned sysProg gauth 0 tagAuth (AccountView.keyPtr cfg) authBump
   let leanDec ← checkMint leanMint tok22
+  -- no freeze authority: OpenPool refuses one, and its holder could freeze the LEAN pool's vault
+  SolanaM.require ((← AccountView.readDataU32 leanMint 46) == 0) (Err.custom 11)
   checkVault buybackVault wsolMint tokenProg gauth
   checkVault burn leanMint tok22 gauth
   checkWsolAccount treasury
@@ -612,11 +657,15 @@ keeps the fees it was created with), and to the buyback limit at once. -/
   let what ← loadU8 ixPtr 1
   let c := AccountView.dataPtr cfg
   if what == 0 then
+    -- not the LEAN pool: BuybackAndBurn takes both, as distinct accounts
+    SolanaM.require (!(← pubkeyEq (c + cLeanPool) (AccountView.keyPtr target))) Err.invalidArgument
     pubkeyCopy (c + cKeeper) (AccountView.keyPtr target)
   else if what == 1 then
     pubkeyCopy (c + cAdmin) (AccountView.keyPtr target)
   else if what == 2 then
     checkWsolAccount target
+    -- not the buyback vault: Sweep pays both, as distinct accounts
+    SolanaM.require (!(← pubkeyEq (c + cBuybackVault) (AccountView.keyPtr target))) Err.invalidArgument
     pubkeyCopy (c + cTreasury) (AccountView.keyPtr target)
   else
     SolanaM.fail Err.invalidArgument
@@ -631,7 +680,11 @@ keeps the fees it was created with), and to the buyback limit at once. -/
   SolanaM.require ((← loadU64 c (cLeanPool)) == 0 && (← loadU64 c (cLeanPool + 8)) == 0 &&
     (← loadU64 c (cLeanPool + 16)) == 0 && (← loadU64 c (cLeanPool + 24)) == 0) (Err.custom 13)
   SolanaM.require (← pubkeyEq (d + offMintA) (c + cLeanMint)) (Err.custom 9)
+  SolanaM.require (← isWsol (d + offMintB)) (Err.custom 10)
   SolanaM.require ((← loadU8 d offPhase) == phaseAmm) (Err.custom 4)
+  -- a key that fills the slot (all zeros would leave it empty), and not the keeper's (as SetRole)
+  SolanaM.require (!(← keyIs (AccountView.keyPtr pool) 0 0 0 0)) Err.invalidArgument
+  SolanaM.require (!(← pubkeyEq (c + cKeeper) (AccountView.keyPtr pool))) Err.invalidArgument
   pubkeyCopy (c + cLeanPool) (AccountView.keyPtr pool)
 
 /-! ## Launch -/
@@ -658,6 +711,7 @@ metadata pointer to the mint itself, with no authority. -/
 /-- The pool's record, from Config's current parameters. -/
 @[noinline] def writeLaunchPool (d c : Ptr) (bump : UInt8) (mint wsolMint vaultA vaultB lpMint auth creator : AccountView)
     (slot : UInt64) : SolanaM Unit := do
+  memset d 0 poolSize
   storeU64 d offMagic poolMagic
   storeU8 d offBump bump
   storeU8 d offDecA launchDecimals
@@ -875,7 +929,7 @@ took in and the 20% kept back; its first shares, `⌊√(A·B)⌋`, are locked f
   SolanaM.require ((← loadU8 d offPhase) == phaseComplete) (Err.custom 4)
   let resB ← loadU64 d offResB
   SolanaM.require (resB > 0) (Err.custom 4)
-  let shares := firstShares ammTokens resB
+  let shares ← sqrtProduct ammTokens resB
   SolanaM.require (shares > locked) (Err.custom 4)
   storeU64 d offResA ammTokens
   storeU64 d offVirtA 0
@@ -927,6 +981,7 @@ took in and the 20% kept back; its first shares, `⌊√(A·B)⌋`, are locked f
   checkLpMint lpMint tokenProg auth
   let d := AccountView.dataPtr pool
   let c := AccountView.dataPtr cfg
+  memset d 0 poolSize
   storeU64 d offMagic poolMagic
   storeU8 d offBump bump
   storeU8 d offDecA decA
@@ -994,7 +1049,8 @@ took in and the 20% kept back; its first shares, `⌊√(A·B)⌋`, are locked f
   let decB ← loadU8 d offDecB
   if shares0 == 0 then
     SolanaM.require ((← checkMint l.mintA l.progA) == decA && (← checkMint l.mintB l.progB) == decB) Err.invalidAccountData
-    let shares := firstShares maxA maxB
+    SolanaM.require ((← AccountView.readDataU32 l.mintA 46) == 0) (Err.custom 11)
+    let shares ← sqrtProduct maxA maxB
     SolanaM.require (shares > locked) Err.invalidArgument
     SolanaM.require (shares - locked >= minShares) Err.invalidArgument
     tokenTransferChecked l.progA l.userA l.mintA l.vaultA l.user maxA decA
@@ -1016,6 +1072,9 @@ took in and the 20% kept back; its first shares, `⌊√(A·B)⌋`, are locked f
 @[noinline] def withdraw (a0 : AccountView) (progId ixPtr : Ptr) (ixLen : UInt64) : SolanaM Unit := do
   SolanaM.require (ixLen >= 25) Err.invalidInstructionData
   let l ← liquidityAccounts a0 progId
+  -- the LP account is the signer's own: the token programs let anyone burn from an account the System
+  -- program or the incinerator owns, so without this anyone could redeem shares sent there to be burnt
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr l.userLp + 32) (AccountView.keyPtr l.user)) Err.illegalOwner
   let shares ← loadU64 ixPtr 1
   let minA ← loadU64 ixPtr 9
   let minB ← loadU64 ixPtr 17
@@ -1051,7 +1110,8 @@ creator fees are taken from the SOL leg, before it goes in (a buy) or after it c
   let userA ← nextDistinct vaultB
   let userB ← nextDistinct userA
   let progA ← nextDistinct userB
-  let progB ← nextDistinct progA
+  let progB0 ← AccountView.nextCursor progA
+  let progB ← tokenProgramAt progB0 9 progA 9 progA
   SolanaM.require (← AccountView.isSigner user) Err.missingRequiredSignature
   checkTokenOr2022Prog progA
   checkTokenProg progB
@@ -1211,6 +1271,8 @@ it. Only the keeper may; it chooses when, how much (up to the cap) and the least
   requireRecorded pool solVault offVaultB
   requireRecorded pool leanMint offMintA
   requireRecorded pool wsolMint offMintB
+  checkWsolMint wsolMint
+  SolanaM.require ((← loadU8 (AccountView.dataPtr pool) offPhase) == phaseAmm) (Err.custom 4)
   let maxIn ← loadU64 ixPtr 1
   let minLean ← loadU64 ixPtr 9
   let c := AccountView.dataPtr cfg
