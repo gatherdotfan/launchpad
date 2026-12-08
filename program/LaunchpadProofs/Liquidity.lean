@@ -19,15 +19,15 @@ maxima went in, those shares less the locked ones were minted to the user. A lat
 `depositStep` (Layer 1: the shares the smaller of the two proportions, each side's payment the shares' worth rounded
 up and at most its maximum, each share's worth in either token no lower). Either way `Deposited`: the user's two
 token accounts paid exactly those amounts into the two vaults, the LP supply and the user's LP balance rose by the
-shares minted, the record holds the new reserves and share count, nothing else above the stack changed, and the
-LP was minted only on a call signed for the pool's authority.
+shares minted, the record holds the new reserves and share count, nothing else above the stack changed, and the pool's
+authority is the address `["auth", pool, bump]` derives unless it signed.
 
 Withdraw. The pool's share count is at least its locked shares (a graduated pool's first liquidity), and the shares
 withdrawn at most the difference; lean-amm's `withdrawStep` (each side paid the shares' worth rounded down, at
 least its minimum, the locked 1,000 never paid out, each share's worth no lower); `Withdrawn`: the shares were
 burned from the user's own LP account, the two vaults paid those amounts to the user, the record holds the new
-reserves and count, nothing else above the stack changed, and the vaults paid only on a call signed for the pool's
-authority.
+reserves and count, nothing else above the stack changed, and the pool's authority, the
+vaults', is the address `["auth", pool, bump]` derives unless it signed.
 
 The transfers and the burn are stated as the token programs make them (`Xfer`, `Burnt`, `TokenSpec.lean`): what
 each call checked, the lamports of native (wrapped SOL) accounts, and the paths the programs may take (a delegate's
@@ -316,8 +316,8 @@ theorem liqTail_ok {d a b c : UInt64} {t s' : SvmState} {u : Unit} (hd : d.toNat
 /-- What a deposit moved, seen from `s` (before) and `s'` (after): the user's two token accounts paid `payA` and
 `payB` into the two vaults; `minted` LP tokens were minted to the user's LP account, by an LP mint whose
 authority is the pool's authority, the LP account being of that mint; the reserves and share count are now
-`nA`, `nB`, `nS`; no other byte above the stack changed; and the LP was minted only on a call signed for the
-pool's authority, which, unless it signed itself, is the address `["auth", pool, bump]` derives. -/
+`nA`, `nB`, `nS`; no other byte above the stack changed; and the pool's authority, the LP mint's,
+is the address `["auth", pool, bump]` derives unless it signed (`signer`). -/
 structure Deposited (s s' : SvmState) (l : LeanAmm.Liquidity) (decA decB : UInt8) (payA payB minted nA nB nS : UInt64) :
     Prop where
   userAPaid : (s'.readU64 (l.userA + 152)).toNat + payA.toNat = (s.readU64 (l.userA + 152)).toNat
@@ -573,8 +573,8 @@ theorem depositCore_ok {l : LeanAmm.Liquidity} {pA pB sh nA nB nS : UInt64} {dec
 /-- What a withdrawal moved, seen from `s` (before) and `s'` (after): `sh` LP tokens were burned from the user's LP
 account (an account of the LP mint, owned by the user, which held at least `sh`), the LP supply falling by the
 same; the two vaults paid `outA` and `outB` to the user's two token accounts; the reserves and share count are now
-`nA`, `nB`, `nS`; no other byte above the stack changed; and the vaults paid only on a call signed for the pool's
-authority, which, unless it signed itself, is the address `["auth", pool, bump]` derives. -/
+`nA`, `nB`, `nS`; no other byte above the stack changed; and the pool's authority, the
+vaults', is the address `["auth", pool, bump]` derives unless it signed. -/
 structure Withdrawn (s s' : SvmState) (l : LeanAmm.Liquidity) (decA decB : UInt8) (sh outA outB nA nB nS : UInt64) :
     Prop where
   lpMintOf : bytesAt s.mem (l.userLp + 88) 32 = bytesAt s.mem (l.lpMint + 8) 32

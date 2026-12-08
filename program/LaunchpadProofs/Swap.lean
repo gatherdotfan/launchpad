@@ -13,7 +13,7 @@ swapped (lean-amm's `swapStep`); the user's wSOL paid the whole amount into the 
 paid what the swap gives. SOL out (0): the tokens are swapped, the fee taken from the SOL that comes out, the
 user got the rest (at least their minimum). Either way the reserves become the swap's, the four ledgers and
 the volume rose by exactly the fee's shares and the SOL leg, nothing else above the stack changed, and the
-vault that paid did so only on a call signed for the pool's authority.
+pool's authority, the vaults', is the address `["auth", pool, bump]` derives unless it signed.
 -/
 
 namespace LaunchpadProofs

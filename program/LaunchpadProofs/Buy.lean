@@ -251,7 +251,9 @@ structure TradeLayout (s : SvmState) (t : Trade) : Prop where
 and its step and fee are Layer 1's (`net` SOL into the curve, `leg` the leg the fee is on, `fee` split into
 `cr` for the creator, `bb` for buyback, `tr` for the treasury); the user paid `net + fee` in wSOL into the SOL
 vault and got `out` tokens from the token vault; the pool's record moved by exactly those amounts; nothing else
-above the stack changed; and the token vault paid only on a call signed for the pool's authority. -/
+above the stack changed; and the pool's authority is the address `["auth", pool, bump]` derives unless it signed
+(`signer`, under Agave's signer rule: an equation between addresses, not a record of which call carried the
+signature). -/
 structure Bought (s s' : SvmState) (t : Trade) (gross minOut extra out net leg fee cr bb tr : UInt64) : Prop where
   phase0 : s.readU8 (t.pool + 88 + 257) = phaseCurve
   xOk : (s.readU64 (t.pool + 88 + 216)).toNat + (s.readU64 (t.pool + 88 + 240)).toNat < 2 ^ 64

@@ -8,8 +8,8 @@ import LaunchpadProofs.Admin
 owns, from the pool's SOL vault, of exactly what the pool owed the creator (more than 0); the ledger is now 0,
 the pool's and Config's running totals of creator payouts rose by it, and no other byte above the stack
 changed except what the token program's transfer may change (`MayAt`: if the vault is native, the two
-accounts' lamports moved by the same amount, and the theorem says so; the vault's delegate fields). The vault
-paid out only on a call signed for the pool's authority (`["auth", pool, bump]`). Assumed: SPL Token's
+accounts' lamports moved by the same amount, and the theorem says so; the vault's delegate fields). The pool's
+authority, which the vault belongs to, is the address `["auth", pool, bump]` derives unless it signed (`signer`). Assumed: SPL Token's
 `TransferChecked` as `TransferSpecAll` describes it.
 -/
 

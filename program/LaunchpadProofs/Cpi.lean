@@ -6,7 +6,9 @@ import LaunchpadProofs.OpenPool
 `cpiExec_ok`: `cpiExec`, with one to four accounts, lays out a 328-byte frame below the stack pointer and changes
 nothing else before the call; the call it makes is to the program given, with the listed accounts' metas
 (`metasFrom`) and infos (`infosFrom`, each `infoAt`: key, lamports, length, data, owner, signer and writable flags
-as the runtime gave them), the data and the signer seeds given; and it returned 0.
+as the runtime gave them), in the same order (`metas_infos_keys`), the data and the signer seeds given; and it
+returned 0. The data and seeds are given by pointer and length, decoded after the helper wrote its frame: a call
+site that needs their bytes proves them where it built them, apart from that frame.
 -/
 
 namespace LaunchpadProofs
@@ -35,6 +37,16 @@ def metasFrom (s : SvmState) (accs : UInt64) : Nat → List Meta
 def accsFrom (s : SvmState) (accs : UInt64) : Nat → List UInt64
   | 0 => []
   | k + 1 => s.readU64 accs :: accsFrom s (accs + 16) k
+
+/-- The call's metas and infos list the same accounts in the same order: the `i`-th meta's key is the `i`-th info's.
+So a contract that names an account by its place among the infos names the account the instruction's metas name
+there, which is how Agave resolves them (by key). -/
+theorem metas_infos_keys (s : SvmState) :
+    ∀ (k : Nat) (accs infoP : UInt64),
+      (metasFrom s accs k).map Meta.keyPtr = (infosFrom s accs infoP k).map CpiAccountInfo.keyPtr
+  | 0, _, _ => rfl
+  | k + 1, accs, infoP => by
+    simp only [metasFrom, infosFrom, List.map_cons, infoAt, metas_infos_keys s k (accs + 16) (infoP + 56)]
 
 theorem memRead64 (s : SvmState) (a : UInt64) : memReadU64 s.mem a = s.readU64 a := rfl
 

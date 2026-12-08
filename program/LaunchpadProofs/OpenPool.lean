@@ -39,7 +39,8 @@ set_option linter.unusedSimpArgs false
     (pubkeyCopy d q >>= f) s = f () (keyCopy s d q) := rfl
 
 /-- What `checkVault` tests of a vault: a token account of the token program given, at least 165 bytes, of the
-mint, belonging to the authority, empty, with no delegate (its option tag 0), initialized (state 1), and no close
+mint, belonging to the authority, empty (its public amount; Token-2022 keeps confidential balances in extensions
+not read here), with no delegate (its option tag 0), initialized (state 1), and no close
 authority (its option tag 0). -/
 structure VaultOk (s : SvmState) (vault mint tp auth : Ptr) : Prop where
   owner : key s (vault + 40) = key s (tp + 8)

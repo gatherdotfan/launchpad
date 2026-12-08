@@ -9,8 +9,10 @@ it is updated as work lands.
 
 1. **Arithmetic (Layer 1).** What each step function computes. `Launchpad/Verify.lean`.
 2. **Whole instructions (Layer 2).** For every successful run of an instruction of `Launchpad.entrypoint` (the
-   Lean source), on an input laid out as the runtime lays it out: which accounts it read, which checks they
-   passed, exactly which balances and records changed by how much, and that nothing else changed. Stated with
+   Lean source), on an input laid out as the runtime lays it out: which accounts it checked and changed, which
+   checks they passed, exactly which balances and records changed by how much, and that nothing else changed.
+   (Not which addresses it read: a load leaves the state as it was, so no statement about states can tell an
+   extra read from none.) Stated with
    the accounts the input walk gives (`∀`), not picked (`∃`), so a theorem cannot hold vacuously (lean-amm's
    stated its with `∃ … Layout → Done`; `AmmProofs/Summary.lean` says so).
 3. **Bytecode (Layer 3).** `build/launchpad.so`'s instruction words refine `Launchpad.entrypoint`: whenever the
@@ -75,6 +77,13 @@ writes in the order the program makes them, and the event). `entrypoint_graduate
 primitives, `run_simp` turns the chain into nested `if … then … else err`, `ite_err_ok` turns "it
 succeeded" into the conjunction of the conditions and the final state.
 
+Every `…Done` ends with `Ends s s' ev` (`LaunchpadProofs/Keeps.lean`): from the state before to the state after only
+memory and the stack pointer changed, and the logs are the old logs followed by the instruction's event; the clock,
+the epoch fields and the CPI handler are as they were. `KeepsOnly` carries this through each step (every primitive
+the program uses but the log keeps all but memory and the stack pointer). The event is stated by its five words,
+`event a b c d e`, as lean-svm renders `sol_log_64` (decimals separated by spaces); Agave prints the same five words
+as `Program log: ` and comma-separated hexadecimals, and may replace an over-long log with a truncation notice.
+
 ## Layer 2: instructions that call the token program
 
 `LaunchpadProofs/Sweep.lean` is the template. A call's effect is an `Xfer` (balances moved by exactly the
@@ -92,8 +101,10 @@ state that agrees with the starting one above its stack (`StackOnly`), a success
 curve was open; the amounts are exactly Layer 1's (`BuyMath` is `curveBuyStep_ok`'s conclusion, `SplitMath`
 is `feeSplit_ok`'s); the user's wSOL paid `net + fee` into the SOL vault and the token vault paid `out` to
 the user; the reserves, the four fee ledgers and the volume moved by exactly those amounts; the phase became
-"complete" exactly when the curve sold out; nothing else above the stack changed; and the token vault paid
-only on a call signed for the pool's authority. `entrypoint_buy` lifts it to the entrypoint for the walk's
+"complete" exactly when the curve sold out; nothing else above the stack changed; and the pool's authority is the
+address `["auth", pool, bump]` derives unless it signed (`signer`, under Agave's signer rule). That field is an
+equation between addresses, not a record of which call carried which signature: the payments are stated by their
+balances, the signature's origin by the address. `entrypoint_buy` lifts it to the entrypoint for the walk's
 accounts. One more assumption than Sweep's: Token-2022's `TransferChecked` behaves as specified for mints
 with some property `P` of their own data (`MintLocal`, e.g. "no transfer-fee or transfer-hook extension"),
 and the launch's mint has it. `LaunchpadProofs/Sell.lean` is the same for a sale (`Sold`): the seller gets
@@ -107,14 +118,18 @@ side A's token program SPL Token or Token-2022 (`TransferCheckedSpecFor` for whi
 `LaunchpadProofs/Liquidity.lean`. Fourteen accounts, the last two (each side's token program) possibly
 duplicates: `walkLiq` is the walk with the program's own resolution of those (`tokenProgramAt_ok`), so the
 theorems are still about the walk's accounts, not chosen ones. `deposit_ok`: the first deposit
-(`FirstDeposit`: the mints' owner, initialization and decimals checked, `firstShares` above the 1,000 locked) or a
+(`FirstDeposit`: the mints' owner, initialization and decimals checked, no freezing authority, both mints
+`MintHarmless`, `firstShares` above the 1,000 locked) or a
 later one (`LaterDeposit`: lean-amm's `depositStep`), then `Deposited` (the two payments in, the LP minted, the
 record, the frame, the signer). `withdraw_ok`: the pool's locked shares stay (`shares ≤ supply − locked`),
 lean-amm's `withdrawStep`, then `Withdrawn` (the LP burned from the user's own LP account, the two payments out,
 the record, the frame, the signer). Two more token-program assumptions, for the LP mint (SPL Token):
 `Kit.MintToSpec` and `Kit.BurnSpec`. Both sides' token programs may be Token-2022, so both mints are assumed to
-have `P`. Not restated: `firstShares`'s value (an integer square root; the theorem names the program's function)
-and the result of the first deposit's walk over Token-2022 extensions (proven only to read nothing but the mint).
+have `P`. `MintHarmless` is what the program's walk over a Token-2022 mint's extensions accepted: every extension it finds
+is one of an allowlist. The walk is a filter, not a parser: it stops at the end it is given and does not reject
+malformed trailing bytes, as Token-2022's own parser would. A mint is owned by its token program, which writes
+only well-formed data, so on real mints the two agree. Not restated: `firstShares`'s value (an integer square
+root; the theorem names the program's function).
 
 ## Layer 2: opening a pool
 
@@ -122,8 +137,10 @@ and the result of the first deposit's walk over Token-2022 extensions (proven on
 (`walkOpen`). `openPool_ok`: every check, in the state before (`OpenOk`, with the vaults' and the LP mint's in full:
 `VaultOk`, `LpMintOk`); the authority is the address `["auth", pool, bump]` derives unless it signed
 (`Kit.systemAllocateSigned_ok`); and the state after is *exactly* `openedPool` of the state the authority's
-zero-byte allocation left, a state that differs from the one before only in the 200 bytes below the stack. One more
-assumption: `Kit.AllocateZeroSpec`.
+zero-byte allocation left, a state that differs from the one before only in the 200 bytes below the stack. Both
+mints are `MintHarmless` (the extension allowlist above). A vault's `empty` is its public amount (offset 64) at
+zero: Token-2022's confidential balances and the non-confidential-credits flag live in extension fields the check
+does not read. One more assumption: `Kit.AllocateZeroSpec`.
 
 ## Layer 2: initializing Config
 
@@ -135,8 +152,10 @@ memory its handler proposed), raw-memory lemmas, and the System program's `Alloc
 `entrypoint_initConfig`: a successful InitConfig checked `InitOk` (among it: the signer is the program's upgrade
 authority, as the program's ProgramData records it); the global authority is `["auth", config, authBump]` unless
 it signed; after the three System calls only Config's owner, length and data changed above the stack; the final
-state is exactly `initedConfig` of that state. Not stated: that Config's address is `["config", bump]` (the specs
-do not model the signer check).
+state is exactly `initedConfig` of that state; the LEAN mint is `MintHarmless`. Config did not sign, so under
+Agave's signer rule its address is the one `["config", bump]` derives for the program (`createConfig_pda`,
+`LaunchpadProofs/Signers.lean`): the System calls that create it could only have been signed by those seeds. The
+bump is the instruction's, so one Config per bump is possible; each is the program's own address.
 
 ## Layer 2: buyback and burn
 
@@ -155,28 +174,37 @@ Token-2022's `TransferChecked` and `BurnChecked` for the LEAN mint.
 
 ## Layer 2: launch
 
-`LaunchpadProofs/Launch.lean` (the parts) and `LaunchpadProofs/LaunchMain.lean` (the whole). Fourteen accounts
-(`walkLaunch`). `launch_ok` and `entrypoint_launch`: a successful Launch checked `LaunchOk` (the instruction data's
-name, symbol and URI lengths; no duplicates; the creator and the pool signed; the pool this program's, a pool's size
-and fresh; Config; the System program, SPL Token, Token-2022 and the wSOL mint; the authority not a signer; the mint
-as `LaunchMintOk` says: Token-2022's, 234 bytes, supply 0, 6 decimals, its minting authority the pool's authority, no
-freezing authority, one extension, the metadata pointer to itself with no authority; the two vaults and the LP mint
-the authority's, empty). The authority is `["auth", pool, bump]` unless it signed. Then `Launched`: the pool's record
-is exactly `PoolRecord` (every field: the keys given, Config's parameters at the time, the curve's reserves, the
-launch slot); the mint's supply is `supply`, all of it in the token vault; the mint's minting authority is revoked
-(its 36 bytes zero); the rest of the mint's first 234 bytes are as they were; Config's count of launches rose by
-one; nothing else above the stack changed, outside the mint's account and the 10 KiB past its data (where
-Token-2022 writes the metadata); the clock and the handler are as they were. Then the creator's buy: if the
-instruction asks for none (0 at byte 2), nothing else changed; if it asks for one, it is `Bought` (the curve buy of
-`Buy.lean`, with no surcharge, from the state `Launched` describes) of at most Config's cap
-(`supply / 10000 * devBuyCap`).
+`LaunchpadProofs/Launch.lean` (the parts), `LaunchpadProofs/Metadata.lean` (the two metadata calls) and
+`LaunchpadProofs/LaunchMain.lean` (the whole). Fourteen accounts (`walkLaunch`). `launch_ok` and
+`entrypoint_launch`: a successful Launch checked `LaunchOk` (the instruction data's name, symbol and URI lengths; no
+duplicates; the creator and the pool signed; the pool this program's, a pool's size and fresh; Config; the System
+program, SPL Token, Token-2022 and the wSOL mint; the authority not a signer; the mint as `LaunchMintOk` says:
+Token-2022's, 234 bytes, supply 0, 6 decimals, its minting authority the pool's authority, no freezing authority,
+one extension, the metadata pointer to itself with no authority; the two vaults and the LP mint the authority's,
+empty; the mint and the token vault writable). `LaunchMintOk` is the program's checks, field by field; it does not
+by itself say the bytes decode as a Token-2022 mint (Token-2022 also requires the padding before byte 165 to be
+zero). The writable flags are not checked by the program: `MintTo` requires them, so every successful launch had
+them (`tokenMintToSigned_writable`). The authority is `["auth", pool, bump]` unless it signed.
+
+Then `Launched`: the pool's record is exactly `PoolRecord` (every field: the keys given, Config's parameters at the
+time, the curve's reserves, the launch slot); the mint's supply is `supply`, all of it in the token vault; the mint's
+minting authority is revoked (its 36 bytes zero); the rest of the mint's first 234 bytes are as they were; Config's
+count of launches rose by one; nothing else above the stack changed outside the mint's data length and its data up
+to 560 bytes (the mint's lamports included); the clock and the handler are as they were. And `LaunchMetadata`: the
+mint's data ends with its token-metadata entry, byte for byte (`metaEntry`): update authority none (32 zero bytes),
+so no one can change it; the mint's own address; the name, symbol and URI from the instruction (`launchStrings`);
+no additional fields; the length Token-2022 gives it (`acctLen`: 318 bytes and the strings', 2 more if that is a
+multisig's 355), the rest zero.
+
+Then the creator's buy: if the instruction asks for none (0 at byte 2), nothing else changed; if it asks for one,
+it is `Bought` (the curve buy of `Buy.lean`, with no surcharge, from the state `Launched` describes) of at most
+Config's cap (`supply / 10000 * devBuyCap`), and the metadata is still `LaunchMetadata`. The buy pays the tokens to
+account 12, the token account the creator names: the program checks its mint, not its owner.
 
 Four more Token-2022 assumptions, one per call (`MetadataInitSpec`, `MetadataUpdateSpec`, `MintToSpec`,
-`RevokeSpec`; see the table). The metadata calls are specified only by where they may write, not by what: the
-theorem does not state the metadata's contents (name, symbol, URI) or that its update authority is none afterwards.
-The transfer assumption for the creator's buy is `TransferCheckedSpecFor P` with `P` holding of the launch's mint
-whatever its contents (`∀ m l, P m (acc s 1 + 88) l`), because the launch changes that mint before the buy; take
-`P := fun _ d _ => d = acc s 1 + 88`.
+`RevokeSpec`; see the table). The transfer assumptions for the creator's buy are premises inside `LaunchDone`
+(`TransferSpecAll` for SPL Token, `TransferSpec P` for Token-2022 with `MintLocal P` of the mint as the launch left
+it), asked of the buy alone.
 
 ## For auditors
 
@@ -192,38 +220,91 @@ certificates, which is why the launchpad re-proves the one it uses (`LaunchpadPr
   They say nothing yet about `build/launchpad.so`: that is Layer 3, not started (see the tracker). Until it is
   done, a compiler bug in lean-svm would not be caught by these proofs.
 * They are partial-correctness statements: *if* an instruction succeeds, then the stated checks held and exactly
-  the stated changes happened. They do not claim that a valid request succeeds (a failed instruction changes
-  nothing on Solana).
+  the stated changes happened. They do not claim that a valid request succeeds, and they say nothing of a failed
+  run: the source returns its error with whatever state it had reached; on Solana a failed transaction's program
+  writes are rolled back (its fee is still charged, and a durable nonce may advance).
 * "Nothing else changed" (each theorem's `frame`) covers every byte at or above the stack pointer, which
   includes every account's lamports, owner, flags and data, not only the fields named.
 * Instructions not yet proven at Layer 2: see the tracker.
 
+**Which real runs a theorem covers.** Every program assumption (`TransferSpec`, `MintToSpec`,
+`MetadataInitSpec`, …) is a `∀` over all memories and calls. The real token programs do not meet several of them on
+*every* memory: they accept call shapes, encodings or states the spec excludes (an Assign that keeps the owner, an
+Allocate on an account with data, a mint's authority option with nonzero padding bytes, a balance above the supply,
+a data length Agave would refuse on writeback). That does not make a theorem vacuous for real runs. A run evaluates
+the handler only on the calls it makes. Take the real program as `h`, and let `h'` answer those calls as `h` does
+and refuse every other. The run under `h'` is the same run, and `h'` meets the spec exactly when each call the run
+makes behaves as the spec says. So a theorem **covers a real run when each call that run makes behaves as the spec
+describes**. Our calls are of one shape each: the one Assign changes Config's owner from System to this program; the
+one Allocate is 384 bytes on an account that started empty; the LP mint's authority option is written by SPL Token;
+balances and supplies are those token programs produce. The specs also constrain the whole memory a handler
+proposes, of which the runtime copies back only the writable accounts' bytes: a faithful handler proposes nothing
+outside the accounts it writes, so it meets them; and the theorems' frames are stated on the caller's memory after
+the copy. lean-svm accepting more than Agave (a length change Agave refuses, a flag byte above 1) only widens the
+runs the theorems cover.
+
+**Roles by position.** The contracts name a call's accounts by their place among its infos; Agave resolves an
+instruction's metas by key. The program's call helper builds both from one table, in the same order
+(`metas_infos_keys`: the `i`-th meta's key is the `i`-th info's), and writes each flag as 0 or 1, so on every call
+the program makes the two agree. `cpiExec_ok` itself says where the data and the seeds are (pointers and lengths),
+not what they hold: each call site proves its bytes (the discriminators, the amounts, the metadata strings).
+
+**Signer clauses.** A `signer` conclusion reads: for every signer set `cs` and program id `pid` with Agave's rule
+(`AgaveSigners h cs pid`), if the key did not sign (`¬ cs key`), it is the address the seeds derive for `pid`. To use
+one, take `cs := InputSigners s accs` (the keys the input marks as signers) and `pid` the 32 bytes at `progIdOf s`
+(`LaunchpadProofs/Signers.lean`). `not_inputSigner` turns the program's own check that the account's signer flag
+is clear (with no other input record holding its key) into `¬ cs key`. `progIdOf s` is the program id when the
+input is the loader's serialization: `InputLaidOut` bounds the accounts, not the instruction data's length, so a
+reader taking an arbitrary `s` should add that bound (InitConfig states it: at most 10 KiB).
+
+**Search, not proof.** Files that set `launchpad.aomega` run `omega` after clearing the address facts the goal
+does not use (`LaunchpadProofs/Omega.lean`). It changes only how long the search takes; the kernel checks the same
+kind of proof.
+
 **Trust base.** Lean's kernel; lean-svm's model of the runtime (`SvmState`, `SolanaM`, syscalls, the CPI handler
 as a function of memory); lean-solana-kit's lemmas (themselves kernel-checked, standard axioms). Each theorem
-names its remaining assumptions as hypotheses; there are no others:
+names its remaining assumptions as hypotheses; there are no others. The external assumptions of the entrypoint
+theorems:
 
 | Hypothesis | Meaning | Used by |
 |---|---|---|
 | `Spec.InputLaidOut s` | the input region is laid out as the loader serializes it (account count, each account in range, data ≤ 10 MiB) | every `entrypoint_…` theorem that calls another program |
 | `s.stackSp = 0x200001000` | the loader's initial stack pointer | same |
-| `TransferCheckedSpec h tokenProgramKey` | SPL Token's `TransferChecked`, when it succeeds, moves exactly the amount between the two balances and writes nothing else | Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, BuybackAndBurn, Launch (the creator's buy) |
-| `TransferCheckedSpecFor P h token2022Key`, `MintLocal P s mint` | the same for Token-2022, for mints satisfying a property `P` of their own data, which the trade's mint satisfies | Buy, Sell, Swap (side A on Token-2022), Deposit and Withdraw (either side), BuybackAndBurn (the LEAN leg); Launch with `∀ m l, P m (acc s 1 + 88) l` in place of `MintLocal` |
+| `TransferSpec P h K`, `TransferSpecAll h K` | the token program at `K`'s `TransferChecked`, when it succeeds, on a call whose two accounts differ and whose mint's bytes have `P` (`TransferSpecAll`: any mint): the mint is initialized (at least 82 bytes, `is_initialized` 1) and its decimals are the ones given; both accounts are of the mint; the authority is the source's delegate with allowance for the amount or, if it is not the delegate, the source's owner (the real programs try the delegate first); the balances move by exactly the amount; if the source is native (wrapped SOL), both accounts' lamports move with them; on the delegate path the allowance falls by the amount (and the delegate option may be cleared); nothing else written | Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, BuybackAndBurn; Launch's creator buy (a premise inside `LaunchDone`) |
+| `MintLocal P s mint` | `P` holds of the mint's data bytes (`P (bytesAt mem (mint + 88) len)`): a property of the bytes alone, so it does not depend on where the mint lies | with `TransferSpec P` on Token-2022: Buy, Sell, Swap and Deposit/Withdraw for sides on Token-2022, BuybackAndBurn; Launch's creator buy, of the mint as the launch left it |
 | `MintToSpec h tokenProgramKey` | SPL Token's `MintTo`, when it succeeds: the destination is of the mint, the mint's authority is the one given, and the supply and the destination's balance rise by exactly the amount; nothing else written | Deposit |
 | `MintToSpec h token2022Key` | the same for Token-2022 | Launch (the supply, to the token vault) |
-| `MetadataInitSpec h token2022Key` | Token-2022's token-metadata `Initialize`, when it succeeds: the mint was writable; its data grows by at most 10 KiB; it writes nothing outside the mint's lamports, length and data (grown by at most 10 KiB) and the call's account records, and nothing in the mint's first 234 bytes of data | Launch |
-| `MetadataUpdateSpec h token2022Key` | Token-2022's token-metadata `UpdateAuthority`, when it succeeds: it writes nothing outside the mint's lamports and data, nothing past the data's length, not the length, nothing in the first 234 bytes, and not the call's account records | Launch |
+| `MetadataInitSpec h token2022Key` | Token-2022's token-metadata `Initialize`, when it succeeds on a 234-byte mint whose one extension is the metadata pointer: the mint was writable; its data grows by the metadata entry (`metaEntry`: type 19, its length, the update authority's and the mint's addresses from the call's second and third accounts, the instruction's strings after the discriminator, no additional fields), to `acctLen` of 298 bytes and the instruction's length, within the runtime's 10 KiB, zero-padded; both copies of the length become that; nothing else written outside the call's four 56-byte account infos (not the lamports, not the first 234 bytes) | Launch |
+| `MetadataUpdateSpec h token2022Key` | Token-2022's token-metadata `UpdateAuthority`, when it succeeds on a mint whose data ends with its metadata entry (`MetadataLast`, what `Initialize` leaves): the mint was writable; the entry's update authority (32 bytes at 238) becomes the 32 bytes after the discriminator; nothing else written outside the call's two account infos (not the lamports, not the length) | Launch |
 | `RevokeSpec h token2022Key` | Token-2022's `SetAuthority` of the minting authority to none, when it succeeds: the mint was writable, at least 82 bytes, its minting authority set to the authority given; it zeroes those 36 bytes and writes nothing else | Launch |
-| `BurnSpec h tokenProgramKey` | SPL Token's `Burn`, when it succeeds: the account is of the mint and owned by the authority given, held the amount, and its balance and the supply fall by exactly it; nothing else written | Withdraw |
-| `BurnCheckedSpecFor P h token2022Key` | Token-2022's `BurnChecked(amount, decimals)`, when it succeeds, for mints satisfying `P` (the LEAN mint, with `MintLocal`): what `BurnSpec` says, and the decimals given are the mint's. Unlike the System specs, lean-svm's `defaultCpiHandler` does not model this instruction, so no model is shown to meet it | BuybackAndBurn |
+| `TokenBurnSpec h tokenProgramKey` | SPL Token's `Burn`, when it succeeds: the account is of the mint, the mint initialized, both writable; either the account is owned by the System program or the incinerator (`Unowned`: no authority is checked, as the real programs do) or the authority is its delegate with allowance or else its owner; balance and supply held the amount and fall by it; on the delegate path the allowance falls by it; nothing else written but the account's delegate option and allowance | Withdraw (which itself requires the LP account's owner to be the signing user, so the `Unowned` path cannot burn someone else's LP) |
+| `TokenBurnCheckedSpec P h token2022Key` | Token-2022's `BurnChecked`, when it succeeds, for mints whose bytes have `P`: what `TokenBurnSpec` says, and the decimals given are the mint's. lean-svm's `defaultCpiHandler` does not model it | BuybackAndBurn |
 | `AllocateZeroSpec h` | the System program's `Allocate` of zero bytes, when it succeeds, writes nothing outside its account's 56-byte info record | OpenPool, InitConfig, Launch |
 | `AllocateSpec h` | the System program's `Allocate(space)`, when it succeeds (the call's info below the account's record, its length field below its data): the account was writable and empty, space ≤ 10 KiB; both length copies become the space, that much data is zeroed, nothing else written. lean-svm's `defaultCpiHandler` meets it (`defaultCpiHandler_allocate`) | InitConfig |
 | `AssignSpec h` | the System program's `Assign(owner)`, when it succeeds (the owner bytes below the account's owner field): the account was writable, its owner becomes those 32 bytes, nothing else written. `defaultCpiHandler` meets it (`defaultCpiHandler_assign`) | InitConfig |
 | `(s.readU64 (ixAt s)).toNat ≤ 10240` | the instruction data is at most 10 KiB (the runtime's limit for a call's data); places the program id past the accounts | InitConfig |
-| `AgaveSigners` | Agave's rule for which signatures a CPI may carry | only the `signer` conclusions |
+| `AgaveSigners` | Agave's rule for which signatures a CPI may carry | only the `signer` conclusions (see "Signer clauses") |
+
+Layer 1's theorems stand alone and have their own domains, which the entrypoint proofs discharge where they use
+them:
+
+| Theorem | Hypotheses besides the run |
+|---|---|
+| `feeSplit_ok`, `curveSellStep_ok`, the AMM steps (`AmmMath.lean`) | at least 32 bytes of stack |
+| `curveBuyStep_ok` | at least 64 bytes of stack |
+| `mulDiv64_ok`, `mulDiv64Ceil_ok`, `feeSplit_fee` | the stack given, at least 8 (16) bytes |
+| `surcharge_le`, `surcharge_eq` | start and duration below 2^16 (they are read from 16-bit fields) |
+| `surcharge_antitone` | the same, and the elapsed slots below 2^64 − 1 (so one more does not wrap) |
+
+The administrative instructions read the accounts the input lists in full: SetRole's target cannot be the
+signing admin (Agave serializes a repeated account as a duplicate), so appointing the admin as keeper, or the admin
+again, is two calls or none.
 
 **Where to look.** `LaunchpadProofs/Checks.lean` (the input walk `acc`, `nAcc`, `opOf`, `progIdOf`, and the entry
-tactic), `Layout.lean` (account spacing from `InputLaidOut`), then one file per instruction; each ends with its
-`entrypoint_…` theorem. The `Hold` wrapper in `Buy.lean` is the identity (`def Hold (p : Prop) : Prop := p`); it
+tactic), `Layout.lean` (account spacing from `InputLaidOut`), `Keeps.lean` (`Ends`, what each step keeps),
+`Cpi.lean` and `Invoke.lean` (the call helper and the syscall), `TokenSpec.lean` (the token programs' contracts),
+`Signers.lean` (signer clauses, Config's address), `Metadata.lean` (Launch's two metadata calls), then one file per
+instruction; each ends with its `entrypoint_…` theorem. The `Hold` wrapper in `Buy.lean` is the identity (`def Hold (p : Prop) : Prop := p`); it
 only keeps `omega` from case-splitting on Layer 1 facts.
 
 ## L3.1: how lean-svm compiles functions (surveyed from lean-svm's compiler)

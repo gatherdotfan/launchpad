@@ -9,8 +9,8 @@ import LaunchpadProofs.TokenSpec
 pool recorded, Config, and the buyback vault and treasury Config records, and SPL Token; at least one of the
 pool's buyback and treasury ledgers was owed; and exactly those amounts left the pool's SOL vault, the buyback
 share to the buyback vault and the treasury share to the treasury. The two ledgers are now 0, the pool's and
-Config's running totals rose by the amounts, and no other byte above the stack changed. The vault paid out on
-a call signed for the pool's authority, which, unless it signed itself, is the address `["auth", pool, bump]`
+Config's running totals rose by the amounts, and no other byte above the stack changed. The pool's
+authority, the vault's, unless it signed itself, is the address `["auth", pool, bump]`
 derives with the program's id.
 
 The vault is wrapped SOL: when it is native (`NativeAcct`), its lamports and the destinations' moved with the
@@ -188,8 +188,7 @@ structure SweepDone (s s' : SvmState) (progId pool auth mint vb cfg bv tr tp : P
     ¬ MayAt s.mem vb bv x → ¬ MayAt s.mem vb tr x →
     Outside x (pool + 88 + 344) → Outside x (pool + 88 + 352) → Outside x (pool + 88 + 384) →
     Outside x (pool + 88 + 392) → Outside x (cfg + 88 + 368) → Outside x (cfg + 88 + 336) → s'.mem x = s.mem x
-  /-- The vault paid out on a call signed for the pool's authority: unless the authority itself signed, it is
-  the address `["auth", pool, bump]` derives with the program's id. -/
+  /-- The pool's authority, the vault's: unless it signed itself, it is the address `["auth", pool, bump]` derives with the program's id. -/
   signer : ∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
     ¬ cs (bytesAt s.mem (auth + 8) 32) →
     createProgramAddress [tagBytes tagAuth, bytesAt s.mem (pool + 8) 32, ⟨#[s.readU8 (pool + 88 + 8)]⟩] pid =

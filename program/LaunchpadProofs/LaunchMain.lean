@@ -31,7 +31,10 @@ structure Launch where
   sysProg : Ptr
   tokenProg : Ptr
   tok22 : Ptr
+  /-- The token account the creator names for a creator buy's tokens: of the mint (checked by the transfer), its
+  owner not checked. -/
   creatorA : Ptr
+  /-- The creator's wSOL account, which pays a creator buy. -/
   creatorB : Ptr
 
 /-- The launch accounts the walk gives, from the first (the creator). -/
@@ -123,7 +126,7 @@ structure Launched (s t : SvmState) (l : Launch) (bump : UInt8) : Prop where
     t.mem x = s.mem x
   launches : (t.readU64 (l.cfg + 88 + 352)).toNat = (s.readU64 (l.cfg + 88 + 352)).toNat + 1
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat →
-    (x.toNat < l.mint.toNat + 72 ∨ l.mint.toNat + 88 + 234 + 10240 ≤ x.toNat) →
+    (x.toNat < l.mint.toNat + 80 ∨ l.mint.toNat + 88 + 560 ≤ x.toNat) →
     (x.toNat < l.pool.toNat + 88 ∨ l.pool.toNat + 88 + 512 ≤ x.toNat) →
     Outside x (l.vaultA + 152) → Outside x (l.cfg + 88 + 352) → t.mem x = s.mem x
   clock : t.unixTimestamp = s.unixTimestamp ∧ t.slot = s.slot
@@ -143,6 +146,41 @@ theorem Bought.logs {s s1 : SvmState} {t : Trade} {g m e o n l f c b r : UInt64}
     buybackOwed := B.buybackOwed, treasuryOwed := B.treasuryOwed, fees := B.fees, volume := B.volume,
     phase := B.phase, frame := B.frame, signer := B.signer, stack := B.stack, handler := B.handler }
 
+/-- The strings a launch's instruction gives, as token metadata stores them: the name, the symbol, the URI, each its
+length (bytes 18, 19 and 20) in 4 bytes and then its bytes (one after another from byte 21). -/
+def launchStrings (s : SvmState) (ixPtr : Ptr) : ByteArray :=
+  le32 (s.mem (ixPtr + 18)).toNat ++ bytesAt s.mem (ixPtr + 21) (s.mem (ixPtr + 18)).toNat ++
+    le32 (s.mem (ixPtr + 19)).toNat ++
+    bytesAt s.mem (ixPtr + 21 + (s.mem (ixPtr + 18)).toUInt64) (s.mem (ixPtr + 19)).toNat ++
+    le32 (s.mem (ixPtr + 20)).toNat ++
+    bytesAt s.mem (ixPtr + 21 + (s.mem (ixPtr + 18)).toUInt64 + (s.mem (ixPtr + 19)).toUInt64)
+      (s.mem (ixPtr + 20)).toNat
+
+/-- The token metadata a launch leaves on its mint, in the state `t` (the instruction and the mint's address read in
+the state `s` before): the mint's data ends with its metadata entry (after its first 234 bytes, `metaEntry`); its
+update authority none (32 zero bytes), so it can never change; the mint, its own address; the name, symbol and URI
+the instruction gave (`launchStrings`); no additional fields; the length Token-2022 gives it (`acctLen`), the rest
+zero. -/
+def LaunchMetadata (s t : SvmState) (mint ixPtr : Ptr) : Prop :=
+  (t.readU64 (mint + 80)).toNat = acctLen (306 + (launchStrings s ixPtr).size) ∧
+  bytesAt t.mem (mint + 88 + 234) ((t.readU64 (mint + 80)).toNat - 234) =
+    metaEntry (zeros 32) (bytesAt s.mem (mint + 8) 32) (launchStrings s ixPtr) ++
+    zeros (acctLen (306 + (launchStrings s ixPtr).size) - (306 + (launchStrings s ixPtr).size))
+
+/-- `LaunchMetadata` depends only on the mint's data length and data up to 560 bytes, when that is its length. -/
+theorem LaunchMetadata.congr {s t t' : SvmState} {mint ixPtr : Ptr} (hm : mint.toNat + 88 + 560 < 2 ^ 64)
+    (hn : (t.readU64 (mint + 80)).toNat ≤ 560)
+    (h : ∀ x : UInt64, mint.toNat + 80 ≤ x.toNat → x.toNat < mint.toNat + 88 + 560 → t'.mem x = t.mem x)
+    (M : LaunchMetadata s t mint ixPtr) : LaunchMetadata s t' mint ixPtr := by
+  have e80 : (mint + 80).toNat = mint.toNat + 80 := by lin
+  have e234 : (mint + 88 + 234).toNat = mint.toNat + 322 := by lin
+  have r : t'.readU64 (mint + 80) = t.readU64 (mint + 80) :=
+    rd_of (by omega) fun x h1 h2 => h x (by omega) (by omega)
+  obtain ⟨M1, M2⟩ := M
+  refine ⟨by rw [r]; exact M1, ?_⟩
+  rw [r, ← M2]
+  exact bytesAt_frame (by omega) fun x h1 h2 => h x (by omega) (by omega)
+
 /-- Launch's result, from the state `s` before to `s'` after (`launch_ok`): the checks, the authority's address,
 the launch itself (`Launched`, to a state `t`); with no creator buy, nothing else changed in memory; with one, for
 any property `P` of a mint's bytes: if SPL Token meets its transfer contract, Token-2022 meets it for mints with `P`,
@@ -157,20 +195,26 @@ def LaunchDone (s s' : SvmState) (l : Launch) (progId ixPtr ixLen : Ptr) : Prop 
     ¬ cs (bytesAt s.mem (l.auth + 8) 32) →
     createProgramAddress [tagBytes tagAuth, bytesAt s.mem (l.pool + 8) 32, ⟨#[s.mem (ixPtr + 1)]⟩] pid =
       some (bytesAt s.mem (l.auth + 8) 32)) ∧
-  ∃ t : SvmState, Launched s t l (s.mem (ixPtr + 1)) ∧
+  ∃ t : SvmState, Launched s t l (s.mem (ixPtr + 1)) ∧ LaunchMetadata s t l.mint ixPtr ∧
     (s.readU64 (ixPtr + 2) = 0 → s'.mem = t.mem ∧ Ends s s' (event 1 s.slot 0 0 0)) ∧
     (0 < s.readU64 (ixPtr + 2) → ∀ P : ByteArray → Prop, TransferSpecAll s.cpiHandler tokenProgramKey →
       TransferSpec P s.cpiHandler token2022Key → MintLocal P t l.mint → ∃ out net leg fee cr bb tr,
       Bought t s' l.trade (s.readU64 (ixPtr + 2)) (s.readU64 (ixPtr + 10)) 0 out net leg fee cr bb tr ∧
       out ≤ Launchpad.supply / 10000 * (s.readU16 (l.cfg + 88 + 280)).toUInt64 ∧
+      LaunchMetadata s s' l.mint ixPtr ∧
       Ends s s' (event 2 1 (net + fee) out fee ++ event 1 s.slot out 0 0))
 
-/-- Away from what a launch writes before its count: the mint's account from its data length on, and the 10 KiB after
-its data; the pool's record; the token vault's balance. -/
+/-- Away from what a launch writes before its count: the mint's data length and its data up to 560 bytes; the pool's
+record; the token vault's balance. -/
 def LFar (mint pool vaultA x : Ptr) : Prop :=
-  (x.toNat < mint.toNat + 72 ∨ mint.toNat + 88 + 234 + 10240 ≤ x.toNat) ∧
+  (x.toNat < mint.toNat + 80 ∨ mint.toNat + 88 + 560 ≤ x.toNat) ∧
   (x.toNat < pool.toNat + 88 ∨ pool.toNat + 88 + 512 ≤ x.toNat) ∧
   (x.toNat < vaultA.toNat + 152 ∨ vaultA.toNat + 160 ≤ x.toNat)
+
+/-- Bytes above the stack, where two states agree. -/
+theorem bytesAt_above {s t : SvmState} (A : AgreeAbove s t) {p : UInt64} {n : Nat} (h1 : s.stackSp.toNat ≤ p.toNat)
+    (h2 : p.toNat + n < 2 ^ 64) : bytesAt t.mem p n = bytesAt s.mem p n :=
+  bytesAt_frame h2 fun x a _ => A x (by omega)
 
 /-- The mint's bytes from its decimals to the end of its first 234: a launch leaves them as they were. -/
 def LKept (mint x : Ptr) : Prop := mint.toNat + 88 + 44 ≤ x.toNat ∧ x.toNat < mint.toNat + 88 + 234
@@ -289,47 +333,60 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
   have sl1' := UInt64.le_iff_toNat_le.mp (of_decide_eq_true sl1)
   have ul' := UInt64.le_iff_toNat_le.mp (of_decide_eq_true ul)
   simp only [UInt8.toNat_toUInt64, UInt64.reduceToNat] at nl1' sl1' ul'
+  have u18 : (s.mem (ixPtr + 18)).toUInt64.toNat = (s.mem (ixPtr + 18)).toNat := UInt8.toNat_toUInt64 _
+  have u19 : (s.mem (ixPtr + 19)).toUInt64.toNat = (s.mem (ixPtr + 19)).toNat := UInt8.toNat_toUInt64 _
+  have u20 : (s.mem (ixPtr + 20)).toUInt64.toNat = (s.mem (ixPtr + 20)).toNat := UInt8.toNat_toUInt64 _
+  have e88 : (a1 + 88).toNat = a1.toNat + 88 := by lin
+  have e254 : (a1 + 88 + 166).toNat = a1.toNat + 254 := by lin
+  have EXT : bytesAt t1.mem (a1 + 88 + 166) 4 = le16 18 ++ le16 64 := by
+    rw [show (4 : Nat) = 2 + 2 from rfl, bytesAt_split (a' := a1 + 88 + 168) (by lin),
+      readU16_bytes (m := t1.mem) MO.extType, readU16_bytes (m := t1.mem) MO.extLen]; rfl
   obtain ⟨_, t3, h3, k⟩ := bind_ok k
   have o3 : Only s t3 := o1.trans (Only.of_run h3)
-  obtain ⟨sp3, H3, len3, F3⟩ := metadataInit_ok (by omega) (ab1 a11 (by omega) (by omega))
-    (ab1 a1 (by omega) (by omega)) (ab1 a3 (by omega) (by omega)) (by rw [Ah]; exact hMI)
-    (by rw [AG.key' (by lin) (by lin)]; exact k22) (by simp only [UInt8.toNat_toUInt64]; omega) h3
+  obtain ⟨sp3, H3, len3, B3, ML3, F3⟩ := metadataInit_ok (by omega) (ab1 a11 (by omega) (by omega))
+    (ab1 a1 (by omega) (by omega)) (ab1 a3 (by omega) (by omega)) ⟨by lin, by lin⟩ ⟨by lin, by lin⟩ ⟨by lin, by lin⟩
+    (by rw [Ah]; exact hMI) (by rw [AG.key' (by lin) (by lin)]; exact k22) (by simp only [UInt8.toNat_toUInt64]; omega)
+    m80 EXT h3
   have kc3 := kc_metadataInit _ _ _ _ _ _ _ _ _ _ _ _ _ _ h3
   have q3 : t3.stackSp.toNat + 768 = t1.stackSp.toNat := by
     rw [sp3]; exact sub_toNat' (b := 768) (by simp only [UInt64.reduceToNat]; omega)
-  rw [m80] at len3
-  simp only [UInt64.reduceToNat] at len3
-  have off1 : ∀ x : UInt64, (x.toNat < a1.toNat + 72 ∨ a1.toNat + 88 + 234 + 10240 ≤ x.toNat ∨
-      (a1.toNat + 88 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 234)) → OffMint t1 a1 x := fun x hx => by
-    unfold OffMint; rw [m80]; simp only [UInt64.reduceToNat]; omega
-  have G3 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 72 ∨ a1.toNat + 88 + 234 + 10240 ≤ x.toNat ∨
-      (a1.toNat + 88 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 234)) → t3.mem x = s.mem x := fun x hx hm =>
-    (F3 x (by omega) (off1 x hm)).trans (AG x hx)
+  simp only [UInt8.toNat_toUInt64] at len3 B3 F3
+  generalize hN : acctLen (318 + (s.mem (ixPtr + 18)).toNat + (s.mem (ixPtr + 19)).toNat +
+    (s.mem (ixPtr + 20)).toNat) = N at len3 B3 F3
+  have hN1 : 318 + (s.mem (ixPtr + 18)).toNat + (s.mem (ixPtr + 19)).toNat + (s.mem (ixPtr + 20)).toNat ≤ N := by
+    rw [← hN]; unfold acctLen; split <;> omega
+  have hN2 : N ≤ 560 := by rw [← hN]; unfold acctLen; split <;> omega
+  have G3 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 80 ∨
+      (a1.toNat + 88 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 234) ∨ a1.toNat + 88 + N ≤ x.toNat) →
+      t3.mem x = s.mem x := fun x hx hm =>
+    (F3 x (by omega) hm).trans (AG x hx)
   have ab3 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack t3.stackSp a :=
     fun a h1 h2 => ⟨by omega, by omega⟩
+  have e80 : (a1 + 80).toNat = a1.toNat + 80 := by lin
+  have lenM3 : t3.readU64 (a1 + 80) ≤ 10485760 := UInt64.le_iff_toNat_le.mpr (by rw [len3]; simp; omega)
   obtain ⟨_, t4, h4, k⟩ := bind_ok k
   have o4 : Only s t4 := o3.trans (Only.of_run h4)
-  obtain ⟨sp4, H4, F4⟩ := metadataFreeze_ok (by omega) (ab3 a11 (by omega) (by omega))
+  obtain ⟨sp4, H4, Z4, F4⟩ := metadataFreeze_ok (by omega) (ab3 a11 (by omega) (by omega))
     (ab3 a1 (by omega) (by omega)) (ab3 a3 (by omega) (by omega)) (by rw [H3, Ah]; exact hMU)
     (by rw [key_frame (p := a11 + 8) (by lin) fun x h1 h2 => by
       have e : (a11 + 8).toNat = a11.toNat + 8 := by lin
-      exact G3 x (by omega) (Or.inr (Or.inl (by omega)))]; exact k22) h4
+      exact G3 x (by omega) (Or.inr (Or.inr (by omega)))]; exact k22) lenM3 ML3 h4
   have kc4 := kc_metadataFreeze _ _ _ _ _ _ _ _ h4
   have q4 : t4.stackSp.toNat + 488 = t3.stackSp.toNat := by
     rw [sp4]; exact sub_toNat' (b := 488) (by simp only [UInt64.reduceToNat]; omega)
   have m4 : t4.readU64 (a1 + 80) = t3.readU64 (a1 + 80) :=
-    rd_of (a := a1 + 80) (by lin) fun x h1 h2 => by
-      have e : (a1 + 80).toNat = a1.toNat + 80 := by lin
-      exact F4 x (by omega) (by unfold OffMintData; right; left; omega)
-  have G4 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 72 ∨ a1.toNat + 88 + 234 + 10240 ≤ x.toNat ∨
+    rd_of (a := a1 + 80) (by lin) fun x h1 h2 => F4 x (by omega) (Or.inl (by omega))
+  have G4 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (x.toNat < a1.toNat + 80 ∨ a1.toNat + 88 + 560 ≤ x.toNat ∨
       (a1.toNat + 88 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 234)) → t4.mem x = s.mem x := fun x hx hm =>
-    (F4 x (by omega) (by
-      unfold OffMintData
-      have e80 : (a1 + 80).toNat = a1.toNat + 80 := by lin
-      omega)).trans (G3 x hx hm)
+    (F4 x (by omega) (by omega)).trans (G3 x hx (by omega))
   have G4' : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t4.mem x = s.mem x :=
     fun x hx hf => G4 x hx (by unfold LFar LKept at hf; omega)
-  clear G3 F3 F4 off1
+  -- the metadata, its update authority none
+  have e234 : (a1 + 88 + 234).toNat = a1.toNat + 322 := by lin
+  have e238 : (a1 + 88 + 238).toNat = a1.toNat + 326 := by lin
+  have META4 := metaEntry_freeze (m' := t4.mem) (q := a1 + 88 + 238) (by simp) (by lin) (by omega) (by omega) B3
+    Z4 fun x h1 h2 h3 => F4 x (by omega) (by omega)
+  clear G3 F3 F4 B3 ML3 Z4
   -- the supply, minted to the token vault
   have e_m : (a1 + 124).toNat = a1.toNat + 124 := by lin
   have e_v : (a4 + 152).toNat = a4.toNat + 152 := by lin
@@ -337,8 +394,7 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
   have e_c : (a7 + 88).toNat = a7.toNat + 88 := by lin
   have ab4 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack t4.stackSp a :=
     fun a h1 h2 => ⟨by omega, by omega⟩
-  have lenM4 : t4.readU64 (a1 + 80) ≤ 10485760 := by
-    apply UInt64.le_iff_toNat_le.mpr; rw [m4]; simp only [UInt64.reduceToNat]; omega
+  have lenM4 : t4.readU64 (a1 + 80) ≤ 10485760 := by rw [m4]; exact lenM3
   have lenV4 : t4.readU64 (a4 + 80) ≤ 10485760 := by
     have e : (a4 + 80).toNat = a4.toNat + 80 := by lin
     rw [rd_of (a := a4 + 80) (by lin) fun x h1 h2 =>
@@ -494,6 +550,23 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
           UInt64.reduceToNat]; omega
       exact G9 x hx (Or.inl ⟨hm, hp, ho'⟩) hc'
     · rw [sp9]; constructor <;> omega
+  -- the metadata, as the launch left it
+  have T94 : ∀ x : UInt64, (a1.toNat + 80 ≤ x.toNat ∧ x.toNat < a1.toNat + 88) ∨
+      (a1.toNat + 88 + 234 ≤ x.toNat ∧ x.toNat < a1.toNat + 88 + 560) → t9.mem x = t4.mem x := fun x hx =>
+    (F59 x (by omega) (by omega) (by omega) (by omega)).trans (F5 x (by omega) (by omega) (by omega))
+  have r9 : t9.readU64 (a1 + 80) = t3.readU64 (a1 + 80) := by
+    rw [← m4]; exact rd_of (by lin) fun x h1 h2 => T94 x (Or.inl ⟨by omega, by omega⟩)
+  have MD9 : LaunchMetadata s t9 a1 ixPtr := by
+    have hsz : (launchStrings s ixPtr).size = 12 + (s.mem (ixPtr + 18)).toNat + (s.mem (ixPtr + 19)).toNat +
+        (s.mem (ixPtr + 20)).toNat := by
+      simp only [launchStrings, ByteArray.size_append, le32_size, bytesAt_size]; omega
+    have eN : 306 + (launchStrings s ixPtr).size = 318 + (s.mem (ixPtr + 18)).toNat + (s.mem (ixPtr + 19)).toNat +
+        (s.mem (ixPtr + 20)).toNat := by rw [hsz]; omega
+    refine ⟨by rw [r9, len3, eN, hN], ?_⟩
+    rw [r9, len3, eN, hN, bytesAt_frame (m := t4.mem) (by omega) fun x h1 h2 => T94 x (Or.inr ⟨by omega, by omega⟩),
+      META4]
+    simp (disch := lin) only [bytesAt_above AG]
+    simp only [launchStrings, UInt64.add_assoc]
   -- what was checked
   have LOK : LaunchOk s progId ixPtr ixLen ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩ := by
     have hn0 := UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true nl0)
@@ -519,7 +592,7 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
     rd_of (by omega) fun x h1 h2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
   have hcap : t9.readU16 (a7 + 88 + 280) = s.readU16 (a7 + 88 + 280) :=
     rd16_of (by omega) fun x h1 h2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
-  refine ⟨hlen, LOK, Apda, t9, L, ?_, ?_⟩
+  refine ⟨hlen, LOK, Apda, t9, L, MD9, ?_, ?_⟩
   all_goals
     unfold loadU16 at k
     simp only [load64_bind, load16_bind, cDevBuyCap] at k
@@ -584,7 +657,25 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
       (by rw [hd9]; exact hT) (by rw [hd9]; exact hT22) hPm hb1
     have E1 : Ends t9 s1 (event 2 1 (net + fee) r fee) := Logs.ends' (logs_curveBuy _ _ _ _) hb1 hl
     rw [← hs', show t6.slot = s.slot from o6.slot]
-    exact ⟨r, net, leg, fee, cr, bb, tr, B.logs, of_decide_eq_true hc, (Ends.of_only o9 E1).then_log 1 s.slot r 0 0⟩
+    have sp9' : t9.stackSp.toNat ≤ s.stackSp.toNat := by omega
+    have MDs : LaunchMetadata s s1 a1 ixPtr := by
+      refine MD9.congr (by omega) (by rw [r9, len3]; exact hN2) fun x h1 h2 => ?_
+      have nm : ∀ a b : Ptr, a1.toNat + 10336 ≤ a.toNat → a.toNat ≤ a13.toNat → a1.toNat + 10336 ≤ b.toNat →
+          b.toNat ≤ a13.toNat → ¬ MayAt t9.mem a b x := fun a b ha ha' hb hb' hm => by
+        unfold MayAt In at hm
+        simp only [UInt64.toNat_add, UInt64.reduceToNat] at hm
+        rcases hm with h | h | ⟨-, h | h⟩ | h | h <;> omega
+      have ne : x ≠ a2 + 88 + 257 := fun e => by
+        have := congrArg UInt64.toNat e; simp only [UInt64.toNat_add, UInt64.reduceToNat] at this; omega
+      exact B.frame x (by omega) (nm _ _ (by simp only [Launch.trade]; omega) (by simp only [Launch.trade]; omega)
+        (by simp only [Launch.trade]; omega) (by simp only [Launch.trade]; omega))
+        (nm _ _ (by simp only [Launch.trade]; omega) (by simp only [Launch.trade]; omega)
+        (by simp only [Launch.trade]; omega) (by simp only [Launch.trade]; omega))
+        (by simp only [Launch.trade]; lin) (by simp only [Launch.trade]; lin) (by simp only [Launch.trade]; lin)
+        (by simp only [Launch.trade]; lin) (by simp only [Launch.trade]; lin) (by simp only [Launch.trade]; lin)
+        (by simp only [Launch.trade]; lin) (by simp only [Launch.trade]; exact ne)
+    exact ⟨r, net, leg, fee, cr, bb, tr, B.logs, of_decide_eq_true hc, MDs,
+      (Ends.of_only o9 E1).then_log 1 s.slot r 0 0⟩
 
 /-- `LaunchLayout` of the walk from the input's first account, the instruction data after the fourteenth, from the
 fourteen being no duplicates alone. -/

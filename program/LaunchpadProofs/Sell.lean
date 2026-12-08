@@ -97,7 +97,8 @@ theorem sellTail_ok {d A B k g f c b tr : UInt64} {t s' : SvmState} {u : Unit}
 (`gross` SOL for the tokens) and fee are Layer 1's at the curve fee plus `extra`, the fee is less than `gross`
 and the seller got at least `minSol`; the user's token account paid the tokens into the token vault and the
 SOL vault paid `gross - fee` in wSOL to the user; the pool's record moved by exactly those amounts; nothing else
-above the stack changed; and the SOL vault paid only on a call signed for the pool's authority. -/
+above the stack changed; and the pool's authority, the SOL vault's, is the address `["auth", pool, bump]`
+derives unless it signed (`signer`). -/
 structure Sold (s s' : SvmState) (t : Trade) (tokens minSol extra gross fee cr bb tr : UInt64) : Prop where
   phase0 : s.readU8 (t.pool + 88 + 257) = phaseCurve
   xOk : (s.readU64 (t.pool + 88 + 216)).toNat + (s.readU64 (t.pool + 88 + 240)).toNat < 2 ^ 64
