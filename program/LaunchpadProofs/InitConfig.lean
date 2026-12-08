@@ -1,4 +1,7 @@
 import LaunchpadProofs.Invoke
+import LaunchpadProofs.Signers
+
+set_option launchpad.aomega true
 
 /-!
 # InitConfig, whole (Layer 2)
@@ -13,12 +16,14 @@ the keeper, the System program, SPL Token, Token-2022). A successful initializat
 it began in: none of the accounts is a duplicate; the authority signed and is the program's upgrade authority (the
 program account is the upgradeable loader's, points at the ProgramData given, which records the authority);
 the System program, SPL Token, Token-2022 and the wSOL mint are those; Config was writable and empty; the global
-authority did not sign; the LEAN mint is a Token-2022 mint, initialized; the buyback vault holds wSOL and the burn
-account LEAN, each a token account of the global authority, empty, with no delegate and no close authority
+authority and Config did not sign; the LEAN mint is a Token-2022 mint, initialized, that passed `checkMint`'s
+extension policy (`AmmProofs.MintHarmless`); the buyback vault holds wSOL and the burn account LEAN, each a token account of the global authority, empty, with no delegate and no close authority
 (`VaultOk`); the treasury is an SPL Token account of wSOL.
 
-The global authority is the address `["auth", config, authBump]` derives, unless it signed (Agave's signer rule).
-The state `t` the three System calls left differs from the state before, at and above the stack pointer, only in
+The global authority is the address `["auth", config, authBump]` derives, and Config the address
+`["config", bump]` derives (`createConfig_pda`), each unless the caller held its signature (Agave's signer rule;
+`Signers.lean` says how to instantiate the clause). Several Configs, one per bump, remain possible, each only by the
+program's upgrade authority. The state `t` the three System calls left differs from the state before, at and above the stack pointer, only in
 Config's owner (this program), length (384) and data (zero); the state after is exactly `initedConfig` of `t`:
 the magic, the layout version, the two bumps, the admin, keeper, treasury, LEAN mint, buyback vault, burn account
 and global authority, and the default parameters.
@@ -338,6 +343,8 @@ structure InitOk (s : SvmState) (progId : Ptr) (w : InitAccounts) : Prop where
   cfgNotSigner : s.readU8 (w.cfg + 1) = 0
   leanMintNoFreeze : s.readU32 (w.leanMint + 88 + 46) = 0
   treasuryInit : s.readU8 (w.treasury + 88 + 108) = 1
+  /-- The LEAN mint passed `checkMint`'s extension policy (`AmmProofs.MintHarmless`). -/
+  leanMintHarmless : AmmProofs.MintHarmless s.mem (w.leanMint + 88) (s.readU64 (w.leanMint + 80))
 
 /-- Where the runtime puts InitConfig's fourteen accounts and the program id: above a stack with the 976 bytes
 the three System calls use, each with 16 MiB to spare before the end of memory; the authority's and Config's
@@ -349,7 +356,8 @@ def InitLayout (s : SvmState) (a0 progId : Ptr) : Prop :=
     (s.readU8 (Spec.skipV s a0 1) = 0xFF →
       (Spec.skipV s a0 1).toNat + (s.readU64 (Spec.skipV s a0 1 + 80)).toNat + 10336 ≤ (Spec.skipV s a0 2).toNat) ∧
     (∀ k, 2 ≤ k → k ≤ 13 → (Spec.skipV s a0 2).toNat ≤ (Spec.skipV s a0 k).toNat) ∧
-    (Spec.skipV s a0 13).toNat ≤ progId.toNat ∧ progId.toNat + 64 < 2 ^ 64
+    (Spec.skipV s a0 13).toNat ≤ progId.toNat ∧ progId.toNat + 64 < 2 ^ 64 ∧
+    (s.readU8 (Spec.skipV s a0 7) = 0xFF → (s.readU64 (Spec.skipV s a0 7 + 80)).toNat ≤ 10485760)
 
 /-- `VaultOk` reads only memory: it holds of `s` with any stack pointer. -/
 theorem VaultOk.restack {s : SvmState} {sp v m tp a : UInt64} (V : VaultOk { s with stackSp := sp } v m tp a) :
@@ -376,12 +384,16 @@ def initedConfig (t : SvmState) (w : InitAccounts) (bump authBump : UInt8) : Svm
   (t3.writeU64 (c + cGraduation) 50000000000).writeU64 (c + cMaxBuyback) 250000000
 
 /-- What a successful InitConfig did, from the state `s` before to `s'` after (`initConfig_ok`). -/
-def InitDone (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
+def InitRun (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
     3 ≤ ixLen ∧ InitOk s progId (walkInit s a0) ∧
     (∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
       ¬ cs (bytesAt s.mem ((walkInit s a0).gauth + 8) 32) →
       createProgramAddress [tagBytes tagAuth, bytesAt s.mem ((walkInit s a0).cfg + 8) 32, ⟨#[s.mem (ixPtr + 2)]⟩] pid =
         some (bytesAt s.mem ((walkInit s a0).gauth + 8) 32)) ∧
+    (∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
+      ¬ cs (bytesAt s.mem ((walkInit s a0).cfg + 8) 32) →
+      createProgramAddress [configSeed, ⟨#[s.mem (ixPtr + 1)]⟩] pid =
+        some (bytesAt s.mem ((walkInit s a0).cfg + 8) 32)) ∧
     ∃ t : SvmState, t.stackSp = s.stackSp - 976 ∧ t.cpiHandler = s.cpiHandler ∧
       (∀ x : UInt64, s.stackSp.toNat ≤ x.toNat →
         (x.toNat < (walkInit s a0).cfg.toNat + 40 ∨ (walkInit s a0).cfg.toNat + 72 ≤ x.toNat) →
@@ -390,17 +402,22 @@ def InitDone (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
       (∀ i : UInt64, i.toNat < 384 → t.mem ((walkInit s a0).cfg + 88 + i) = 0) ∧
       s' = initedConfig t (walkInit s a0) (s.mem (ixPtr + 1)) (s.mem (ixPtr + 2))
 
+/-- What a successful InitConfig did (`initConfig_ok`): `InitRun`, and nothing changed but memory and the stack pointer. -/
+def InitDone (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
+  InitRun s s' a0 progId ixPtr ixLen ∧ Ends s s' []
+
 set_option maxHeartbeats 16000000 in
 /-- InitConfig, whole: for the accounts the input walk gives, a successful initialization checked `InitOk`; the
-global authority is the address `["auth", config, authBump]` derives, unless it signed (Agave's rule); the state
+global authority is the address `["auth", config, authBump]` derives and Config the address `["config", bump]`
+derives, each unless the caller held its signature (Agave's rule); the state
 `t` the three System calls left differs from the state before, at and above the stack pointer, only in Config's
 owner (now this program), length (384) and data (zero); and the state after is exactly `initedConfig` of `t`. -/
-theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
+theorem initConfig_run {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
     (L : InitLayout s a0 progId) (hAl : AllocateSpec s.cpiHandler) (hAs : AssignSpec s.cpiHandler)
     (hA0 : AllocateZeroSpec s.cpiHandler)
-    (h : Launchpad.initConfig a0 progId ixPtr ixLen s = .ok u s') : InitDone s s' a0 progId ixPtr ixLen := by
-  unfold InitDone
-  obtain ⟨hsp, Ab, G0, G1, M, hp1, hp2⟩ := L
+    (h : Launchpad.initConfig a0 progId ixPtr ixLen s = .ok u s') : InitRun s s' a0 progId ixPtr ixLen := by
+  unfold InitRun
+  obtain ⟨hsp, Ab, G0, G1, M, hp1, hp2, Ln7⟩ := L
   have A0 : AboveStack s.stackSp a0 := Ab 0 (by omega)
   have A1 : AboveStack s.stackSp (Spec.nextAcc s a0) := Ab 1 (by omega)
   have A2 : AboveStack s.stackSp (Spec.nextAcc s (Spec.nextAcc s a0)) := Ab 2 (by omega)
@@ -429,7 +446,8 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
   have G0' : s.readU8 a0 = 0xFF → a0.toNat + 10336 ≤ (Spec.nextAcc s a0).toNat := G0
   have G1' : s.readU8 (Spec.nextAcc s a0) = 0xFF → (Spec.nextAcc s a0).toNat + (s.readU64 ((Spec.nextAcc s a0) + 80)).toNat + 10336 ≤ (Spec.nextAcc s (Spec.nextAcc s a0)).toNat := G1
   have hp1' : (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))))))).toNat ≤ progId.toNat := hp1
-  clear Ab M G0 G1 hp1
+  have L7 : s.readU8 (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))) = 0xFF → (s.readU64 ((Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))) + 80)).toNat ≤ 10485760 := Ln7
+  clear Ab M G0 G1 hp1 Ln7
   have hw : walkInit s a0 = ⟨a0, (Spec.nextAcc s a0), (Spec.nextAcc s (Spec.nextAcc s a0)), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))))))))))⟩ := rfl
   rw [hw]
   unfold Launchpad.initConfig nextDistinct AccountView.requireNonDup checkSystemProg checkTokenProg checkToken2022
@@ -468,6 +486,7 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
   have g1 := G1' n1
   -- Config: allocated and assigned
   obtain ⟨_, t, hc, h⟩ := bind_ok h
+  have Cpda := createConfig_pda hsp A11 A1 hc
   obtain ⟨Csp, Ch, Cw, Ce, Ck, Cl, Cz, Cf⟩ := createConfig_ok hsp A11 A1 hp2 (by omega) (by omega) hsys hAl hAs hc
   obtain ⟨p1, p2⟩ := A0; obtain ⟨q1, q2⟩ := A1; obtain ⟨r1, r2⟩ := A2; obtain ⟨v1, v2⟩ := A4
   obtain ⟨y1, y2⟩ := A11
@@ -493,6 +512,7 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
     exact T2F x (by omega) (Or.inr (by omega))
   -- the checks after it
   obtain ⟨_, t3, h3, h⟩ := bind_ok h
+  have HL := AmmProofs.checkMint_harmless h3
   obtain ⟨et, -, hoL, hiL⟩ := checkMint_ok h3; subst t3
   unfold AccountView.readDataU32 at h
   simp only [load32_bind] at h
@@ -523,6 +543,12 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
   obtain ⟨⟨⟨x0, x1⟩, x2⟩, x3⟩ := cW
   obtain ⟨⟨⟨y0', y1'⟩, y2'⟩, y3'⟩ := cPo
   obtain ⟨⟨⟨z0, z1⟩, z2⟩, z3⟩ := cDo
+  have hHL : AmmProofs.MintHarmless s.mem (a7 + 88) (s.readU64 (a7 + 80)) := by
+    have e80 : (a7 + 80).toNat = a7.toNat + 80 := by lin
+    have e88 : (a7 + 88).toNat = a7.toNat + 88 := by lin
+    have l7 := L7 n7
+    rw [R (a7 + 80) (by omega) (by omega)] at HL
+    exact AmmProofs.MintHarmless_congr (fun x hx _ => (T2F x (by omega) (Or.inr (by omega))).symm) (by omega) HL
   have e40 : ∀ p : UInt64, p.toNat + 2 ^ 24 < 2 ^ 64 → ∀ c : UInt64, c.toNat ≤ 512 → (p + c).toNat = p.toNat + c.toNat :=
     fun p hp c hc => by rw [UInt64.toNat_add]; omega
   refine ⟨hlen, ⟨?_, sg, hsys, key_eq_of t0 t1 t2' t3, key_eq_of u0 u1 u2 u3, key_eq_of x0 x1 x2 x3, cP,
@@ -532,8 +558,8 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
       ⟨(show a2.toNat ≤ a4.toNat by omega), v2⟩,
     VaultOk.restack <| VU.back (s := { s with stackSp := a2 }) AG ⟨(show a2.toNat ≤ a8.toNat by omega), w8'⟩
       ⟨(show a2.toNat ≤ a7.toNat by omega), w7'⟩ ⟨(show a2.toNat ≤ a13.toNat by omega), w13'⟩
-      ⟨(show a2.toNat ≤ a4.toNat by omega), v2⟩, ?_, ?_, ?_, cNS', ?_, ?_⟩,
-    ?_, t2, ?_, Ah.trans Ch, ?_, ?_, ?_, ?_, rfl⟩
+      ⟨(show a2.toNat ≤ a4.toNat by omega), v2⟩, ?_, ?_, ?_, cNS', ?_, ?_, hHL⟩,
+    ?_, Cpda, t2, ?_, Ah.trans Ch, ?_, ?_, ?_, ?_, rfl⟩
   · simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
     exact ⟨n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13⟩
   · rw [← K (a7 + 40) (by rw [e40 a7 w7' 40 (by decide)]; simp; omega) (by rw [e40 a7 w7' 40 (by decide)]; simp; omega),
@@ -575,6 +601,15 @@ theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState}
     have e : (a1 + 88 + i).toNat = a1.toNat + 88 + i.toNat := by lin
     rw [Afr _ (Or.inr (by omega))]; exact Cz i hi
 
+
+/-- The same, and only memory and the stack pointer changed: the CPI handler, the clock, the epoch and the logs
+are as they were (nothing is logged). -/
+theorem initConfig_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
+    (L : InitLayout s a0 progId) (hAl : AllocateSpec s.cpiHandler)
+    (hAs : AssignSpec s.cpiHandler) (hA0 : AllocateZeroSpec s.cpiHandler)
+    (h : Launchpad.initConfig a0 progId ixPtr ixLen s = .ok u s') : InitDone s s' a0 progId ixPtr ixLen :=
+  ⟨initConfig_run L hAl hAs hA0 h, Logs.ends0 (ko_initConfig _ _ _ _) h⟩
+
 /-- `InitLayout`, from the input's being laid out as the runtime does with fourteen accounts, the loader's stack,
 and instruction data of at most 10 KiB (the runtime's limit for a call's data). -/
 theorem initLayout_of {s : SvmState} (hP : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
@@ -589,7 +624,8 @@ theorem initLayout_of {s : SvmState} (hP : Spec.InputLaidOut s) (hsp : s.stackSp
   unfold Spec.InRegion at r14
   unfold acc at m r14 hpid
   refine ⟨by rw [hsp]; decide, fun k hk => acc_aboveStack hP hsp (k := k) (by omega), fun hd => ?_, fun hd => ?_,
-    fun k h1 h2 => acc_mono hP (i := 2) (j := k) h1 (by omega), by omega, by omega⟩
+    fun k h1 h2 => acc_mono hP (i := 2) (j := k) h1 (by omega), by omega, by omega,
+    fun hd => (hP.2 7 (by unfold nAcc at hn; omega)).2 (by unfold nAcc at hn; omega) hd⟩
   · exact Nat.le_trans (Nat.add_le_add_right (Nat.le_add_right _ _) _) ((acc_next hP (k := 0) (by omega)).2 hd)
   · exact (acc_next hP (k := 1) (by omega)).2 hd
 

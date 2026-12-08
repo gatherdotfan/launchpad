@@ -1,5 +1,7 @@
 import LaunchpadProofs.Liquidity
 
+set_option launchpad.aomega true
+
 /-!
 # OpenPool, whole (Layer 2)
 
@@ -9,7 +11,8 @@ vaults, the LP mint, the System program, SPL Token, side A's token program, Conf
 program's, a pool's size and not yet initialized; the System program and SPL Token are those; side A's token
 program is SPL Token or Token-2022; Config is this program's; mint B is wSOL and mint A is not; the authority did
 not sign; mint A belongs to side A's program, is initialized and has no freeze authority; mint B belongs to SPL
-Token and is initialized; each vault is a token account of its side's program, for its mint, belonging to the
+Token and is initialized; both passed `checkMint`'s extension policy (`AmmProofs.MintHarmless`: an 82-byte mint, or
+an extended one of account type `Mint` whose extension entries the walk accepted); each vault is a token account of its side's program, for its mint, belonging to the
 authority, empty, with no delegate and no close authority (`VaultOk`); the LP mint is an SPL Token mint whose mint
 authority is the authority, with no supply and no freeze authority (`LpMintOk`).
 
@@ -158,6 +161,11 @@ def walkOpen (s : SvmState) (pool : Ptr) : OpenAccounts :=
   let w := Spec.skipV s pool
   ⟨w 0, w 1, w 2, w 3, w 4, w 5, w 6, w 7, w 8, if s.readU8 (w 9) = 0xFF then w 9 else w 8, w 10⟩
 
+/-- The duplicate marker OpenPool accepts for side A's token program (the 10th account): none, or the 9th's
+(SPL Token, index 8). Every other account is no duplicate (`OpenOk.nonDup`). -/
+def OpenMarker (s : SvmState) (pool : Ptr) : Prop :=
+  s.readU8 (Spec.skipV s pool 9) = 0xFF ∨ s.readU8 (Spec.skipV s pool 9) = 8
+
 /-- What OpenPool checks of its accounts, all in the state it began in. -/
 structure OpenOk (s : SvmState) (progId : Ptr) (w : OpenAccounts) : Prop where
   nonDup : ∀ a ∈ [w.pool, w.auth, w.mintA, w.mintB, w.vaultA, w.vaultB, w.lpMint, w.sysProg, w.tokenProg, w.cfg],
@@ -182,12 +190,18 @@ structure OpenOk (s : SvmState) (progId : Ptr) (w : OpenAccounts) : Prop where
   vaultA : VaultOk s w.vaultA w.mintA w.progA w.auth
   vaultB : VaultOk s w.vaultB w.mintB w.tokenProg w.auth
   lpMint : LpMintOk s w.lpMint w.tokenProg w.auth
+  /-- Mint A passed `checkMint`'s extension policy (`AmmProofs.MintHarmless`): a plain 82-byte mint, or an
+  extended one whose account type is `Mint` and whose extension entries the walk accepted. -/
+  mintAHarmless : AmmProofs.MintHarmless s.mem (w.mintA + 88) (s.readU64 (w.mintA + 80))
+  /-- The same of mint B. -/
+  mintBHarmless : AmmProofs.MintHarmless s.mem (w.mintB + 88) (s.readU64 (w.mintB + 80))
 
 /-- Where the runtime puts OpenPool's eleven accounts: above a stack with the 200 bytes the authority's
 allocation uses, each with 16 MiB to spare before the end of memory, the second at least 8 bytes after the first. -/
 def OpenLayout (s : SvmState) (pool : Ptr) : Prop :=
   200 ≤ s.stackSp.toNat ∧ (∀ k ≤ 10, AboveStack s.stackSp (Spec.skipV s pool k)) ∧
-    pool.toNat + 8 ≤ (Spec.skipV s pool 1).toNat
+    pool.toNat + 8 ≤ (Spec.skipV s pool 1).toNat ∧
+    (∀ k ≤ 10, s.readU8 (Spec.skipV s pool k) = 0xFF → (s.readU64 (Spec.skipV s pool k + 80)).toNat ≤ 10485760)
 
 /-- The pool's record after an opening, from the state `t` the authority's allocation left, written in the order
 the program writes it: all of the record zero first (`zeroFill`, so every byte the list below leaves out is 0:
@@ -207,8 +221,8 @@ def openedPool (t : SvmState) (w : OpenAccounts) (bump decA decB : UInt8) : SvmS
   (t5.writeU16 (d + 272) 0).writeU64 (d + 328) locked
 
 /-- What a successful OpenPool did, from the state `s` before to `s'` after (`openPool_ok`). -/
-def OpenDone (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
-    2 ≤ ixLen ∧ OpenOk s progId (walkOpen s a0) ∧
+def OpenRun (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
+    2 ≤ ixLen ∧ (OpenOk s progId (walkOpen s a0) ∧ OpenMarker s a0) ∧
     (∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
       ¬ cs (bytesAt s.mem ((walkOpen s a0).auth + 8) 32) →
       createProgramAddress [tagBytes tagAuth, bytesAt s.mem (a0 + 8) 32, ⟨#[s.mem (ixPtr + 1)]⟩] pid =
@@ -218,17 +232,21 @@ def OpenDone (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
       s' = openedPool t (walkOpen s a0) (s.mem (ixPtr + 1)) (s.readU8 ((walkOpen s a0).mintA + 88 + 44))
         (s.readU8 ((walkOpen s a0).mintB + 88 + 44))
 
+/-- What a successful OpenPool did (`openPool_ok`): `OpenRun`, and nothing changed but memory and the stack pointer. -/
+def OpenDone (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
+  OpenRun s s' a0 progId ixPtr ixLen ∧ Ends s s' []
+
 set_option maxHeartbeats 8000000 in
 /-- OpenPool, whole: for the accounts the input walk gives, a successful opening checked `OpenOk`; the authority
 is the address `["auth", pool, bump]` derives, unless it signed (Agave's rule); and the state after is exactly
 `openedPool` of the state the zero-byte allocation of the authority left, which differs from the state before
 only in the 200 bytes below the stack. -/
-theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
+theorem openPool_run {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
     (L : OpenLayout s a0) (hA0 : AllocateZeroSpec s.cpiHandler)
     (h : Launchpad.openPool a0 progId ixPtr ixLen s = .ok u s') :
-    OpenDone s s' a0 progId ixPtr ixLen := by
-  unfold OpenDone
-  obtain ⟨hsp, Ab, hk⟩ := L
+    OpenRun s s' a0 progId ixPtr ixLen := by
+  unfold OpenRun
+  obtain ⟨hsp, Ab, hk, Ln⟩ := L
   have A0 : AboveStack s.stackSp a0 := Ab 0 (by omega)
   have A1 : AboveStack s.stackSp (Spec.nextAcc s a0) := Ab 1 (by omega)
   have A2 : AboveStack s.stackSp (Spec.nextAcc s (Spec.nextAcc s a0)) := Ab 2 (by omega)
@@ -241,7 +259,11 @@ theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {
   have A9 : AboveStack s.stackSp (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))) := Ab 9 (by omega)
   have A10 : AboveStack s.stackSp (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))))))) := Ab 10 (by omega)
   have hk' : a0.toNat + 8 ≤ (Spec.nextAcc s a0).toNat := hk
-  clear Ab hk
+  have L2 : s.readU8 (Spec.nextAcc s (Spec.nextAcc s a0)) = 0xFF →
+      (s.readU64 (Spec.nextAcc s (Spec.nextAcc s a0) + 80)).toNat ≤ 10485760 := Ln 2 (by omega)
+  have L3 : s.readU8 (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))) = 0xFF →
+      (s.readU64 (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)) + 80)).toNat ≤ 10485760 := Ln 3 (by omega)
+  clear Ab hk Ln
   have hw : walkOpen s a0 = ⟨a0, (Spec.nextAcc s a0), (Spec.nextAcc s (Spec.nextAcc s a0)), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0)))))))), (if s.readU8 (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))) = 0xFF then (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))) else (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))), (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s (Spec.nextAcc s a0))))))))))⟩ := rfl
   rw [hw]
   unfold Launchpad.openPool nextDistinct AccountView.requireNonDup checkSystemProg checkTokenProg checkConfig
@@ -252,6 +274,11 @@ theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {
   obtain ⟨hlen, n0, n1, n2, n3, n4, n5, n6, n7, n8, h⟩ := h
   obtain ⟨pA, t1, h1, k1⟩ := bind_ok h
   obtain ⟨et1, hA⟩ := tokenProgramAt_ok h1
+  have mk : OpenMarker s a0 := by
+    rcases hA with ⟨b1, -, -⟩ | ⟨-, b2, -⟩ | ⟨-, -, b3, -⟩
+    · exact Or.inl b1
+    · exact Or.inr b2
+    · exact Or.inr b3
   subst t1
   run_simp at k1
   simp only [ite_err_ok, SvmStep.ok.injEq, ABI.nonDupMarker, UInt64.add_zero, Bool.and_eq_true,
@@ -282,12 +309,14 @@ theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {
     rcases hA with ⟨-, rfl, -⟩ | ⟨-, -, rfl⟩ | ⟨-, -, -, rfl⟩ <;> assumption
   -- the checks after it, in `t`, read back in `s`
   obtain ⟨decA, t2, h2, k3⟩ := bind_ok k2
+  have HA := AmmProofs.checkMint_harmless h2
   obtain ⟨et, hdA, hoA, hiA⟩ := checkMint_ok h2; subst t2
   unfold AccountView.readDataU32 at k3
   simp only [load32_bind] at k3
   obtain ⟨_, t3, h3, k4⟩ := bind_ok k3
   obtain ⟨hfz, et⟩ := require_ok h3; subst t3
   obtain ⟨decB, t4, h4, k5⟩ := bind_ok k4
+  have HB := AmmProofs.checkMint_harmless h4
   obtain ⟨et, hdB, hoB, hiB⟩ := checkMint_ok h4; subst t4
   obtain ⟨_, t5, h5, k6⟩ := bind_ok k5
   obtain ⟨et, VA⟩ := checkVault_ok h5; subst t5
@@ -323,12 +352,23 @@ theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {
   rw [AG.key' (p := a3 + 40) (by lin) (by lin), AG.key' (p := a8 + 8) (by lin) (by lin)] at hoB
   rw [AG.rd8 (p := a2 + 88 + 45) (by lin)] at hiA
   rw [AG.rd8 (p := a3 + 88 + 45) (by lin)] at hiB
+  have harm : ∀ {a : UInt64}, s.stackSp.toNat ≤ a.toNat → a.toNat + 2 ^ 24 < 2 ^ 64 →
+      (s.readU64 (a + 80)).toNat ≤ 10485760 →
+      AmmProofs.MintHarmless t.mem (a + 88) (t.readU64 (a + 80)) →
+      AmmProofs.MintHarmless s.mem (a + 88) (s.readU64 (a + 80)) := by
+    intro a h1 h2 hl H
+    have e80 : (a + 80).toNat = a.toNat + 80 := by lin
+    have e88 : (a + 88).toNat = a.toNat + 88 := by lin
+    rw [AG.rd (p := a + 80) (by omega) (by omega)] at H
+    exact AmmProofs.MintHarmless_congr (fun x hx _ => (AG x (by omega)).symm) (by omega) H
+  have hHA := harm q1 q2 (L2 n2) HA
+  have hHB := harm r1 r2 (L3 n3) HB
   have hfz' : s.readU32 (a2 + 88 + 46) = 0 := by
     rw [← AG.rd32 (p := a2 + 88 + 46) (by lin) (by lin)]
     simpa [UInt64.add_assoc, ABI.accDataOffset] using hfz
-  refine ⟨hlen, ⟨?_, c1, c2, c3, c4, c5, hsys, kT, kA, ⟨c8, c9, c10⟩, ?_, ?_, ?_, hoA, hiA, hfz', hoB, hiB,
+  refine ⟨hlen, ⟨⟨?_, c1, c2, c3, c4, c5, hsys, kT, kA, ⟨c8, c9, c10⟩, ?_, ?_, ?_, hoA, hiA, hfz', hoB, hiB,
     VA.back AG A4 ⟨q1, q2⟩ ⟨u1, u2⟩ A1, VB.back AG A5 ⟨r1, r2⟩ ⟨v1, v2⟩ A1,
-    VL.back AG A6 ⟨v1, v2⟩ A1⟩, Apda, t, Asp, Ah, Afr, ?_⟩
+    VL.back AG A6 ⟨v1, v2⟩ A1, hHA, hHB⟩, mk⟩, Apda, t, Asp, Ah, Afr, ?_⟩
   · simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
     exact ⟨n0, n1, n2, n3, n4, n5, n6, n7, n8, c0⟩
   · obtain ⟨⟨⟨z0, z1⟩, z2⟩, z3⟩ := c11
@@ -344,11 +384,19 @@ theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {
       Launchpad.offAuth, offVersion, offPhase, offKind, offAmmLp, offAmmProtocol, offAmmCreator, offLocked, cAmmLp,
       cAmmProtocol, layoutVersion, phaseAmm, kindOpen]
 
+
+/-- The same, and only memory and the stack pointer changed: the CPI handler, the clock, the epoch and the logs
+are as they were (nothing is logged). -/
+theorem openPool_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
+    (L : OpenLayout s a0) (hA0 : AllocateZeroSpec s.cpiHandler)
+    (h : Launchpad.openPool a0 progId ixPtr ixLen s = .ok u s') : OpenDone s s' a0 progId ixPtr ixLen :=
+  ⟨openPool_run L hA0 h, Logs.ends0 (ko_openPool _ _ _ _) h⟩
+
 /-- `OpenLayout`, from the input's being laid out as the runtime does with eleven accounts and the loader's stack. -/
 theorem openLayout_of {s : SvmState} (hP : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
     (hn : (nAcc s).toNat = 11) : OpenLayout s 0x400000008 :=
   ⟨by rw [hsp]; decide, fun k hk => acc_aboveStack hP hsp (k := k) (by omega),
-    (acc_next hP (k := 0) (by omega)).1⟩
+    (acc_next hP (k := 0) (by omega)).1, fun k hk hd => (hP.2 k (by unfold nAcc at hn; omega)).2 (by unfold nAcc at hn; omega) hd⟩
 
 /-- The entrypoint: every successful run whose instruction is OpenPool (byte 8) was given eleven accounts and is
 `openPool_ok` of the input walk's accounts, under `Kit.AllocateZeroSpec` (the System program's zero-byte

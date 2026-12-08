@@ -80,7 +80,7 @@ import LaunchpadProofs.LaunchMain
 #print axioms LaunchpadProofs.kc_transferSigned
 #print axioms LaunchpadProofs.kc_burnSigned
 #print axioms LaunchpadProofs.buybackTail_ok
-#print axioms LaunchpadProofs.sysInvokeSignedC_burnChecked
+#print axioms LaunchpadProofs.sysInvoke_burnCheckedX
 #print axioms LaunchpadProofs.burnSigned_ok
 #print axioms LaunchpadProofs.buybackFx_ok
 #print axioms LaunchpadProofs.buybackAndBurn_ok

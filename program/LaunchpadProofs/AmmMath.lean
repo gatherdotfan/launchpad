@@ -1,5 +1,6 @@
 import Launchpad.Verify
 import LeanAmm.Math
+import LaunchpadProofs.Omega
 
 /-!
 # lean-amm's steps, on the kit's multiply-and-divide
@@ -21,7 +22,8 @@ theorem swapStep_ok (resIn resOut amountIn minOut : UInt64) (fee : UInt16) (s s'
     newIn.toNat = resIn.toNat + amountIn.toNat ∧
     newOut.toNat = resOut.toNat - out.toNat ∧
     newIn.toNat * newOut.toNat ≥ resIn.toNat * resOut.toNat ∧
-    0 < newOut.toNat ∧ minOut.toNat ≤ out.toNat := by
+    0 < newOut.toNat ∧ minOut.toNat ≤ out.toNat ∧
+    0 < resIn.toNat ∧ 0 < resOut.toNat ∧ fee.toNat ≤ 1000 ∧ 0 < out.toNat := by
   unfold swapStep at h
   obtain ⟨_, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hres, rfl⟩ := require_ok h1
@@ -57,7 +59,9 @@ theorem swapStep_ok (resIn resOut amountIn minOut : UInt64) (fee : UInt16) (s s'
   have hltN := UInt64.lt_iff_toNat_lt.mp hlt
   have hnewOut : (resOut - out).toNat = resOut.toNat - out.toNat :=
     UInt64.toNat_sub_of_le _ _ (UInt64.le_of_lt hlt)
-  refine ⟨hout, hni, hnewOut, ?_, by omega, UInt64.le_iff_toNat_le.mp hge⟩
+  obtain ⟨hr1, hr2⟩ := hres
+  refine ⟨hout, hni, hnewOut, ?_, by omega, UInt64.le_iff_toNat_le.mp hge, UInt64.lt_iff_toNat_lt.mp hr1,
+    UInt64.lt_iff_toNat_lt.mp hr2, hfeeN, UInt64.lt_iff_toNat_lt.mp hpos⟩
   rw [hni, hnewOut, hout]
   exact Math.swap_keeps_k _ _ _ _
 
@@ -74,14 +78,18 @@ theorem depositStep_ok (maxA maxB resA resB supply minShares : UInt64) (s s' : S
     newA.toNat = resA.toNat + payA.toNat ∧ newB.toNat = resB.toNat + payB.toNat ∧
     newSupply.toNat = supply.toNat + shares.toNat ∧
     newA.toNat * supply.toNat ≥ resA.toNat * newSupply.toNat ∧
-    newB.toNat * supply.toNat ≥ resB.toNat * newSupply.toNat := by
+    newB.toNat * supply.toNat ≥ resB.toNat * newSupply.toNat ∧
+    0 < supply.toNat ∧ 0 < resA.toNat ∧ 0 < resB.toNat ∧ 0 < shares.toNat ∧
+    maxA.toNat * supply.toNat / resA.toNat < 2 ^ 64 ∧ maxB.toNat * supply.toNat / resB.toNat < 2 ^ 64 := by
   unfold depositStep at h
   obtain ⟨_, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hsup, rfl⟩ := require_ok h1
   obtain ⟨sA, s2, h2, k2⟩ := bind_ok k1
-  obtain ⟨_, hqA, hsp2⟩ := Launchpad.Verify.mulDiv64_ok 32 hsp (by omega) h2
+  obtain ⟨hrA, hqA, hsp2⟩ := Launchpad.Verify.mulDiv64_ok 32 hsp (by omega) h2
   obtain ⟨sB, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨_, hqB, hsp3⟩ := Launchpad.Verify.mulDiv64_ok 24 hsp2 (by omega) h3
+  obtain ⟨hrB, hqB, hsp3⟩ := Launchpad.Verify.mulDiv64_ok 24 hsp2 (by omega) h3
+  have fitA : maxA.toNat * supply.toNat / resA.toNat < 2 ^ 64 := by rw [← hqA]; exact sA.toNat_lt
+  have fitB : maxB.toNat * supply.toNat / resB.toNat < 2 ^ 64 := by rw [← hqB]; exact sB.toNat_lt
   obtain ⟨_, s4, h4, k4⟩ := bind_ok k3
   obtain ⟨hmin, rfl⟩ := require_ok h4
   obtain ⟨pA, s5, h5, k5⟩ := bind_ok k4
@@ -113,7 +121,9 @@ theorem depositStep_ok (maxA maxB resA resB supply minShares : UInt64) (s s' : S
         omega
       exact (Nat.min_eq_right (Nat.le_of_lt this)).symm
   subst shares
-  refine ⟨hshares, hpA, hpB, le_toNat' hmax.1, le_toNat' hmax.2, le_toNat' hmin.2, hnA, hnB, hnS, ?_, ?_⟩
+  simp only [decide_eq_true_eq] at hsup
+  refine ⟨hshares, hpA, hpB, le_toNat' hmax.1, le_toNat' hmax.2, le_toNat' hmin.2, hnA, hnB, hnS, ?_, ?_,
+    lt_toNat' hsup, hrA, hrB, lt_toNat' hmin.1, fitA, fitB⟩
   · rw [hnA, hnS, hpA]; exact Math.deposit_keeps_share_value _ _ _ hsP
   · rw [hnB, hnS, hpB]; exact Math.deposit_keeps_share_value _ _ _ hsP
 
@@ -128,7 +138,8 @@ theorem withdrawStep_ok (shares resA resB supply minA minB : UInt64) (s s' : Svm
     newSupply.toNat = supply.toNat - shares.toNat ∧ Math.locked ≤ newSupply.toNat ∧
     (0 < resA.toNat → 0 < newA.toNat) ∧ (0 < resB.toNat → 0 < newB.toNat) ∧
     newA.toNat * supply.toNat ≥ resA.toNat * newSupply.toNat ∧
-    newB.toNat * supply.toNat ≥ resB.toNat * newSupply.toNat := by
+    newB.toNat * supply.toNat ≥ resB.toNat * newSupply.toNat ∧
+    0 < shares.toNat ∧ shares.toNat + Math.locked ≤ supply.toNat := by
   unfold withdrawStep at h
   obtain ⟨_, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hreq, rfl⟩ := require_ok h1
@@ -170,7 +181,7 @@ theorem withdrawStep_ok (shares resA resB supply minA minB : UInt64) (s s' : Svm
     have hlt : shares.toNat * res < supply.toNat * res := Nat.mul_lt_mul_of_pos_right (by omega) hres
     exact Nat.lt_of_mul_lt_mul_right (by rw [Nat.mul_comm res]; omega : out * supply.toNat < res * supply.toNat)
   refine ⟨hpA, hpB, le_toNat' hmins.1, le_toNat' hmins.2, by rw [hpA]; exact hAr, by rw [hpB]; exact hBr,
-    hnA, hnB, hnS, by unfold Math.locked; omega, ?_, ?_, ?_, ?_⟩
+    hnA, hnB, hnS, by unfold Math.locked; omega, ?_, ?_, ?_, ?_, hshN, by unfold Math.locked; omega⟩
   · intro hr; rw [hnA]; have := keeps outA.toNat resA.toNat (by rw [hpA]; exact hA) hr; omega
   · intro hr; rw [hnB]; have := keeps outB.toNat resB.toNat (by rw [hpB]; exact hB) hr; omega
   · rw [hnA, hnS, hpA]; exact Math.withdrawal_keeps_share_value _ _ _ (by omega)

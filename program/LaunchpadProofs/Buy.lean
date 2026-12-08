@@ -1,5 +1,7 @@
 import LaunchpadProofs.Trade
 
+set_option launchpad.aomega true
+
 /-!
 # Buy, whole (Layer 2)
 
@@ -9,8 +11,12 @@ account paid `net + fee` into the pool's SOL vault, the pool's token vault paid 
 user's token account; the pool's reserves, its four fee ledgers and its volume moved by exactly those amounts,
 its phase became "complete" if the curve sold out; and no other byte above the stack changed.
 
-Assumed, besides what Sweep assumes: Token-2022's `TransferChecked` behaves as specified for mints satisfying
-some property `P` of the mint's own data (`MintLocal`), and the launch's mint has it.
+Both payments are stated as the token programs make them (`Xfer`, `TokenSpec.lean`): if the user's wSOL account is
+native, the user's and the vault's lamports moved with the balances; the token programs may take the delegate
+path (the user's account delegated to the signer), which the conclusion names (`AuthOk`).
+
+Assumed, besides what Sweep assumes: Token-2022's `TransferChecked` behaves as specified (`TransferSpec P`) for
+mints whose bytes have some property `P`, and the launch's mint has it (`MintLocal`).
 -/
 
 namespace LaunchpadProofs
@@ -18,55 +24,6 @@ namespace LaunchpadProofs
 open LeanSVM LeanSVM.CPI Kit Launchpad LeanAmm
 
 set_option linter.unusedSimpArgs false
-
-/-- `P` holds of the mint at `mint`, and of any memory agreeing with this one on the mint's data: it is a
-property of the mint's own data. -/
-def MintLocal (P : Mem → UInt64 → UInt64 → Prop) (s : SvmState) (mint : Ptr) : Prop :=
-  ∀ m : Mem, (∀ x : UInt64, (mint + 88).toNat ≤ x.toNat →
-    x.toNat < (mint + 88).toNat + (s.readU64 (mint + 80)).toNat → m x = s.mem x) →
-    P m (mint + 88) (s.readU64 (mint + 80))
-
-/-- An unsigned `TransferChecked`, through a token program behaving as specified for the mint, as an `Xfer`. -/
-theorem xfer_plain {tp src mint dst auth : Ptr} {amt : UInt64} {dec : UInt8} {s t : SvmState} {u : Unit}
-    {K : UInt64 × UInt64 × UInt64 × UInt64} {P : Mem → UInt64 → UInt64 → Prop}
-    (hsp : 376 ≤ s.stackSp.toNat)
-    (htp : AboveStack s.stackSp tp) (hsrc : AboveStack s.stackSp src) (hmint : AboveStack s.stackSp mint)
-    (hdst : AboveStack s.stackSp dst) (hauth : AboveStack s.stackSp auth)
-    (hT : TransferCheckedSpecFor P s.cpiHandler K) (hprog : key s (tp + 8) = K)
-    (hap : Apart (src + 152) (dst + 152))
-    (hmax : s.readU64 (src + 80) ≤ 10485760 ∧ s.readU64 (dst + 80) ≤ 10485760)
-    (hP : ∀ m : Mem, (∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → m x = s.mem x) →
-      P m (mint + 88) (s.readU64 (mint + 80)))
-    (h : tokenTransferChecked tp src mint dst auth amt dec s = .ok u t) : Xfer s t src dst amt := by
-  obtain ⟨⟨-, -, -, -, hs, hle, hd, -, fr⟩, hsp', hh⟩ :=
-    tokenTransferChecked_ok hsp htp hsrc hmint hdst hauth hT hprog hap hmax hP h
-  have e : t.stackSp.toNat + 376 = s.stackSp.toNat := by
-    rw [hsp', UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by simpa using hsp))]; simp; omega
-  exact ⟨by omega, by omega, hh, by omega, hd, fun x hx h1 h2 => fr x (Or.inr hx) h1 h2⟩
-
-/-- A signed `TransferChecked`, through a token program behaving as specified for the mint, as an `Xfer`; and
-the signer rule's consequence, as in `xfer_signed`. -/
-theorem xfer_signedFor {tp src mint dst pda ks : Ptr} {amt : UInt64} {dec : UInt8} {tag : UInt32} {bump : UInt8}
-    {s t : SvmState} {u : Unit} {K : UInt64 × UInt64 × UInt64 × UInt64} {P : Mem → UInt64 → UInt64 → Prop}
-    (hsp : 448 ≤ s.stackSp.toNat)
-    (htp : AboveStack s.stackSp tp) (hsrc : AboveStack s.stackSp src) (hmint : AboveStack s.stackSp mint)
-    (hdst : AboveStack s.stackSp dst) (hpda : AboveStack s.stackSp pda) (hks : AboveStack s.stackSp ks)
-    (hT : TransferCheckedSpecFor P s.cpiHandler K) (hprog : key s (tp + 8) = K)
-    (hap : Apart (src + 152) (dst + 152))
-    (hmax : s.readU64 (src + 80) ≤ 10485760 ∧ s.readU64 (dst + 80) ≤ 10485760)
-    (hP : ∀ m : Mem, (∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → m x = s.mem x) →
-      P m (mint + 88) (s.readU64 (mint + 80)))
-    (h : tokenTransferCheckedSigned tp src mint dst pda amt dec tag ks bump s = .ok u t) :
-    Xfer s t src dst amt ∧
-    (∀ (cs : ByteArray → Prop) (progId : ByteArray), AgaveSigners s.cpiHandler cs progId →
-      ¬ cs (bytesAt s.mem (pda + 8) 32) →
-      createProgramAddress [tagBytes tag, bytesAt s.mem ks 32, ⟨#[bump]⟩] progId =
-        some (bytesAt s.mem (pda + 8) 32)) := by
-  obtain ⟨⟨-, -, -, -, hs, hle, hd, -, fr⟩, hder, hsp', hh⟩ :=
-    tokenTransferCheckedSigned_ok hsp htp hsrc hmint hdst hpda hks hT hprog hap hmax hP h
-  have e : t.stackSp.toNat + 448 = s.stackSp.toNat := by
-    rw [hsp', UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by simpa using hsp))]; simp; omega
-  exact ⟨⟨by omega, by omega, hh, by omega, hd, fun x hx h1 h2 => fr x (Or.inr hx) h1 h2⟩, hder⟩
 
 theorem rd_apart8 {s : SvmState} {a b : UInt64} {v : UInt8} (h : a.toNat < b.toNat ∨ b.toNat + 8 ≤ a.toNat)
     (hb : b.toNat + 8 < 2 ^ 64) : (s.writeU8 a v).readU64 b = s.readU64 b :=
@@ -254,7 +211,9 @@ def BuyMath (x y real gross feeBps minOut out net leg : UInt64) : Prop :=
       out.toNat = y.toNat * net.toNat / (x.toNat + net.toNat)) ∨
    (out = real ∧ leg = net ∧
       net.toNat = (x.toNat * real.toNat + (y.toNat - real.toNat) - 1) / (y.toNat - real.toNat) ∧
-      net.toNat + (net.toNat * feeBps.toNat + 9999) / 10000 ≤ gross.toNat))
+      net.toNat + (net.toNat * feeBps.toNat + 9999) / 10000 ≤ gross.toNat ∧ 0 < net.toNat ∧
+      real.toNat ≤ y.toNat * (gross.toNat - (gross.toNat * feeBps.toNat + 9999) / 10000) /
+        (x.toNat + (gross.toNat - (gross.toNat * feeBps.toNat + 9999) / 10000))))
 
 /-- What Layer 1's `feeSplit_ok` says the fee split computed. -/
 def SplitMath (leg feeBps creatorBps fee c b t : UInt64) : Prop :=
@@ -262,11 +221,14 @@ def SplitMath (leg feeBps creatorBps fee c b t : UInt64) : Prop :=
   leg.toNat * feeBps.toNat ≤ fee.toNat * 10000 ∧
   c.toNat + b.toNat + t.toNat = fee.toNat ∧
   (t.toNat = b.toNat ∨ t.toNat = b.toNat + 1) ∧
-  c.toNat ≤ leg.toNat * creatorBps.toNat / 10000
+  c.toNat = leg.toNat * creatorBps.toNat / 10000 ∧
+  b.toNat = (fee.toNat - c.toNat) / 2 ∧
+  feeBps.toNat ≤ 10000 ∧ creatorBps.toNat ≤ feeBps.toNat
 
 /-- Where the runtime puts a trade's eleven accounts (in the state `s`): above the stack, in order, 10,336 bytes
 apart, the mint's data wholly below the next account; the four token accounts' data within 10 MiB. -/
 structure TradeLayout (s : SvmState) (t : Trade) : Prop where
+  lenMint : (s.readU64 (t.mint + 80)).toNat ≤ 10485760
   above : s.stackSp.toNat ≤ t.user.toNat
   s1 : t.user.toNat + 10336 ≤ t.pool.toNat
   s2 : t.pool.toNat + 10336 ≤ t.auth.toNat
@@ -283,6 +245,7 @@ structure TradeLayout (s : SvmState) (t : Trade) : Prop where
   lenVB : s.readU64 (t.vaultB + 80) ≤ 10485760
   lenUA : s.readU64 (t.userA + 80) ≤ 10485760
   lenUB : s.readU64 (t.userB + 80) ≤ 10485760
+  lenW : (s.readU64 (t.wsolMint + 80)).toNat ≤ 10485760
 
 /-- A curve buy of `out` tokens from the pool of `t`, seen from `s` (before) and `s'` (after): the curve was open
 and its step and fee are Layer 1's (`net` SOL into the curve, `leg` the leg the fee is on, `fee` split into
@@ -304,6 +267,18 @@ structure Bought (s s' : SvmState) (t : Trade) (gross minOut extra out net leg f
   vaultGot : (s'.readU64 (t.vaultB + 152)).toNat = (s.readU64 (t.vaultB + 152)).toNat + (net + fee).toNat
   vaultPaid : (s'.readU64 (t.vaultA + 152)).toNat + out.toNat = (s.readU64 (t.vaultA + 152)).toNat
   userGot : (s'.readU64 (t.userA + 152)).toNat = (s.readU64 (t.userA + 152)).toNat + out.toNat
+  /-- What the token programs checked: the user's wSOL account and the SOL vault are of the wSOL mint (9 decimals),
+  and the signing user may move the amount from the account (its delegate with the allowance, or else its owner);
+  the token vault and the user's token account are of the launch's mint (6 decimals). -/
+  paidChecked : XferChecked s t.userB t.wsolMint t.vaultB t.user (net + fee) wsolDecimals
+  gotChecked : XferMint s t.vaultA t.mint t.userA launchDecimals
+  /-- If the accounts paying are native (wrapped SOL), lamports moved with the balances. -/
+  lamportsB : NativeAcct s.mem (t.userB + 88) →
+    (s'.readU64 (t.userB + 72)).toNat + (net + fee).toNat = (s.readU64 (t.userB + 72)).toNat ∧
+    (s'.readU64 (t.vaultB + 72)).toNat = (s.readU64 (t.vaultB + 72)).toNat + (net + fee).toNat
+  lamportsA : NativeAcct s.mem (t.vaultA + 88) →
+    (s'.readU64 (t.vaultA + 72)).toNat + out.toNat = (s.readU64 (t.vaultA + 72)).toNat ∧
+    (s'.readU64 (t.userA + 72)).toNat = (s.readU64 (t.userA + 72)).toNat + out.toNat
   resA : s'.readU64 (t.pool + 88 + 208) = s.readU64 (t.pool + 88 + 208) - out
   resB : s'.readU64 (t.pool + 88 + 216) = s.readU64 (t.pool + 88 + 216) + net
   creatorOwed : (s'.readU64 (t.pool + 88 + 336)).toNat = (s.readU64 (t.pool + 88 + 336)).toNat + cr.toNat
@@ -313,8 +288,8 @@ structure Bought (s s' : SvmState) (t : Trade) (gross minOut extra out net leg f
   volume : (s'.readU64 (t.pool + 88 + 360)).toNat = (s.readU64 (t.pool + 88 + 360)).toNat + (net + fee).toNat
   phase : s'.readU8 (t.pool + 88 + 257) =
     if out = s.readU64 (t.pool + 88 + 208) then phaseComplete else phaseCurve
-  frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (t.userB + 152) → Outside x (t.vaultB + 152) →
-    Outside x (t.vaultA + 152) → Outside x (t.userA + 152) →
+  frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → ¬ MayAt s.mem t.userB t.vaultB x →
+    ¬ MayAt s.mem t.vaultA t.userA x →
     Outside x (t.pool + 88 + 208) → Outside x (t.pool + 88 + 216) → Outside x (t.pool + 88 + 336) →
     Outside x (t.pool + 88 + 344) → Outside x (t.pool + 88 + 352) → Outside x (t.pool + 88 + 360) →
     Outside x (t.pool + 88 + 368) → x ≠ t.pool + 88 + 257 → s'.mem x = s.mem x
@@ -327,15 +302,16 @@ structure Bought (s s' : SvmState) (t : Trade) (gross minOut extra out net leg f
 
 set_option maxHeartbeats 40000000 in
 theorem curveBuy_ok {t : Trade} {gross minOut extra r : UInt64} {s0 s s' : SvmState}
-    {P : Mem → UInt64 → UInt64 → Prop}
+    {P : ByteArray → Prop}
     (o : StackOnly s0 s) (hsp : 1024 ≤ s.stackSp.toNat) (hsp0 : s0.stackSp.toNat ≤ s.stackSp.toNat + 64)
     (hL : TradeLayout s0 t)
     (hkT : key s0 (t.tokenProg + 8) = tokenProgramKey) (hk22 : key s0 (t.tok22 + 8) = token2022Key)
-    (hT : TransferCheckedSpec s0.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s0.cpiHandler token2022Key) (hP : MintLocal P s0 t.mint)
+    (hT : TransferSpecAll s0.cpiHandler tokenProgramKey)
+    (hT22 : TransferSpec P s0.cpiHandler token2022Key) (hP : MintLocal P s0 t.mint)
     (h : curveBuy t gross minOut extra s = .ok r s') :
-    ∃ net leg fee cr bb tr, Bought s0 s' t gross minOut extra r net leg fee cr bb tr := by
-  obtain ⟨hab, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, htop, lva, lvb, lua, lub⟩ := hL
+    ∃ net leg fee cr bb tr, Bought s0 s' t gross minOut extra r net leg fee cr bb tr ∧
+      ∃ L, s'.logs = L ++ event 2 1 (net + fee) r fee := by
+  obtain ⟨lmint, hab, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, htop, lva, lvb, lua, lub, lw⟩ := hL
   have hu := t.user.toNat_lt
   -- the addresses, as numbers
   have P8 : (t.pool + 8).toNat = t.pool.toNat + 8 := by lin
@@ -366,6 +342,11 @@ theorem curveBuy_ok {t : Trade} {gross minOut extra r : UInt64} {s0 s s' : SvmSt
   have VB : (t.vaultB + 152).toNat = t.vaultB.toNat + 152 := by lin
   have UA : (t.userA + 152).toNat = t.userA.toNat + 152 := by lin
   have UB : (t.userB + 152).toNat = t.userB.toNat + 152 := by lin
+  have VA7 : (t.vaultA + 72).toNat = t.vaultA.toNat + 72 := by lin
+  have VB7 : (t.vaultB + 72).toNat = t.vaultB.toNat + 72 := by lin
+  have UA7 : (t.userA + 72).toNat = t.userA.toNat + 72 := by lin
+  have UB7 : (t.userB + 72).toNat = t.userB.toNat + 72 := by lin
+  have WM80 : (t.wsolMint + 80).toNat = t.wsolMint.toNat + 80 := by lin
   -- reading the pool in `s` is reading it in `s0`
   have rd0 : ∀ c : UInt64, c.toNat ≤ 400 → s.readU64 (t.pool + 88 + c) = s0.readU64 (t.pool + 88 + c) :=
     fun c hc => o.rd (by rw [Pw c hc]; omega) (by rw [Pw c hc]; omega)
@@ -402,51 +383,55 @@ theorem curveBuy_ok {t : Trade} {gross minOut extra r : UInt64} {s0 s s' : SvmSt
   have hh4 : s4.cpiHandler = s0.cpiHandler := O4.1.handler
   have ab4 : ∀ a : Ptr, s0.stackSp.toNat ≤ a.toNat → a.toNat ≤ t.tokenProg.toNat →
       AboveStack s4.stackSp a := fun a h1 h2 => ⟨by omega, by omega⟩
+  have hsB : t.userB.toNat + 217 < 2 ^ 64 := by omega
+  have hdB : t.vaultB.toNat + 160 < 2 ^ 64 := by omega
+  have hsA : t.vaultA.toNat + 217 < 2 ^ 64 := by omega
+  have hdA : t.userA.toNat + 160 < 2 ^ 64 := by omega
+  have fr4 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → s4.mem x = s0.mem x := O4.2.2
+  have abs0 : ∀ a : Ptr, s0.stackSp.toNat ≤ a.toNat → a.toNat ≤ t.tokenProg.toNat →
+      AboveStack s0.stackSp a := fun a h1 h2 => ⟨by omega, by omega⟩
   -- the user's wSOL to the SOL vault
-  have X1 : Xfer s4 t1 t.userB t.vaultB (net + fee) :=
-    xfer_plain (by omega) (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega))
-      (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega))
-      (hh4 ▸ hT)
-      (by rw [key_of (by omega) (fun x h1 h2 => O4.2.2 x (by omega))]; exact hkT) (by lin)
-      ⟨by rw [O4.rd (by omega) (by omega)]; exact lub, by rw [O4.rd (by omega) (by omega)]; exact lvb⟩
-      (fun _ _ => trivial) h6
-  have ag1 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → Outside x (t.userB + 152) → Outside x (t.vaultB + 152) →
-      t1.mem x = s0.mem x := fun x hx o1 o2 => (X1.2.2.2.2.2 x (by omega) o1 o2).trans (O4.2.2 x hx)
+  obtain ⟨X1, C1⟩ := xfer_plain (P := fun _ => True) (by omega) (ab4 _ (by omega) (by omega))
+    (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega))
+    (ab4 _ (by omega) (by omega)) (hh4 ▸ hT)
+    (by rw [key_of (by omega) (fun x h1 h2 => O4.2.2 x (by omega))]; exact hkT) (fun e => by have := congrArg UInt64.toNat e; omega)
+    ⟨by rw [O4.rd (by omega) (by omega)]; exact lub, by rw [O4.rd (by omega) (by omega)]; exact lvb⟩
+    (by rw [O4.rd (by omega) (by omega)]; exact lw) trivial h6
   have q4 := X1.1
   have q5 := X1.2.1
   have hh1 : t1.cpiHandler = s0.cpiHandler := X1.2.2.1.trans hh4
   have ab1 : ∀ a : Ptr, s0.stackSp.toNat ≤ a.toNat → a.toNat ≤ t.tokenProg.toNat →
       AboveStack t1.stackSp a := fun a h1 h2 => ⟨by omega, by omega⟩
-  -- below the user's wSOL account and the SOL vault's balances: as in `s0`
-  have lo1 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → x.toNat < t.vaultB.toNat → t1.mem x = s0.mem x :=
-    fun x h1 h2 => ag1 x h1 (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
+  -- a byte clear of the first transfer: as in `s0`
+  have m1 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → Clear x 1 t.userB t.vaultB → t1.mem x = s0.mem x :=
+    fun x h0 hc => (X1.mem1 (by omega) hc hsB hdB).trans (O4.2.2 x h0)
+  have lo1 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → x.toNat < t.vaultB.toNat + 72 → t1.mem x = s0.mem x :=
+    fun x h0 h1 => m1 x h0 (by clr)
+  have lenM : t1.readU64 (t.mint + 80) = s0.readU64 (t.mint + 80) :=
+    rd_of (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))
+  have hP1 : MintLocal P t1 t.mint := hP.move lenM (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))
   -- the token vault to the user's token account, signed for the authority
-  obtain ⟨X2, D⟩ := xfer_signedFor (P := P) (K := token2022Key) (by omega) (ab1 _ (by omega) (by omega))
+  obtain ⟨X2, C2, D⟩ := xfer_signed (P := P) (K := token2022Key) (by omega) (ab1 _ (by omega) (by omega))
     (ab1 _ (by omega) (by omega)) (ab1 _ (by omega) (by omega)) (ab1 _ (by omega) (by omega))
     (ab1 _ (by omega) (by omega)) (ab1 _ (by omega) (by omega)) (hh1 ▸ hT22)
-    (by rw [key_of (by omega) (fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))]; exact hk22) (by lin)
+    (by rw [key_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))]; exact hk22) (fun e => by have := congrArg UInt64.toNat e; omega)
     ⟨by rw [rd_of (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))]; exact lva,
-     by rw [rd_of (by omega) (fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))]; exact lua⟩
-    (fun m hm => by
-      rw [rd_of (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))]
-      exact hP m (fun x h1 h2 => by
-        rw [hm x (by omega)]; exact lo1 x (by omega) (by omega))) h7
-  have ag2 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → Outside x (t.userB + 152) → Outside x (t.vaultB + 152) →
-      Outside x (t.vaultA + 152) → Outside x (t.userA + 152) → t2.mem x = s0.mem x :=
-    fun x hx o1 o2 o3 o4 => (X2.2.2.2.2.2 x (by omega) o3 o4).trans (ag1 x hx o1 o2)
+     by rw [rd_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))]; exact lua⟩
+    (by rw [lenM]; exact lmint) hP1 h7
   have q6 := X2.1
   have q7 := X2.2.1
   have hh2 : t2.cpiHandler = s0.cpiHandler := X2.2.2.1.trans hh1
+  have m2 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → Clear x 1 t.userB t.vaultB → Clear x 1 t.vaultA t.userA →
+      t2.mem x = s0.mem x :=
+    fun x h0 c1 c2 => (X2.mem1 (by omega) c2 hsA hdA).trans (m1 x h0 c1)
   -- the pool's record, below every balance: as in `s0` before the tail
   have lo2 : ∀ x : UInt64, s0.stackSp.toNat ≤ x.toNat → x.toNat < t.vaultA.toNat → t2.mem x = s0.mem x :=
-    fun x h1 h2 => ag2 x h1 (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
+    fun x h1 h2 => m2 x h1 (by clr) (by clr)
   have pw2 : ∀ c : UInt64, c.toNat ≤ 400 → t2.readU64 (t.pool + 88 + c) = s0.readU64 (t.pool + 88 + c) :=
     fun c hc => rd_of (by rw [Pw c hc]; omega) (fun x h1 h2 => lo2 x (by rw [Pw c hc] at h1; omega)
       (by rw [Pw c hc] at h2; omega))
   -- the tail
+  have hl : ∃ L, s'.logs = L ++ event 2 1 (net + fee) out fee := LastLog.of_run k7
   obtain ⟨rfl, hBn, T208, T216, T336, T344, T352, T368, T360, T257, Tsp, Th, Tf⟩ :=
     buyTail_ok (d := t.pool + 88) (by omega) k7
   rw [pw2 336 (by decide)] at T336
@@ -467,50 +452,75 @@ theorem curveBuy_ok {t : Trade} {gross minOut extra r : UInt64} {s0 s s' : SvmSt
       (fun he => by rw [he] at hx; omega)
   have bal : ∀ a : UInt64, t.vaultA.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → s'.readU64 a = t2.readU64 a :=
     fun a h1 h2 => rd_of h2 (fun x hx1 hx2 => hi x (by omega))
-  -- the four balances: through the tail, the second call, the first call, the arithmetic
-  have f2 : ∀ a : UInt64, s0.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
-      (a.toNat + 8 ≤ t.vaultA.toNat + 152 ∨ t.vaultA.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ t.userA.toNat + 152 ∨ t.userA.toNat + 160 ≤ a.toNat) → t2.readU64 a = t1.readU64 a :=
-    fun a h0 h1 h2 h3 => rd_of h1 (fun x hx1 hx2 => X2.2.2.2.2.2 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))
-  have f1 : ∀ a : UInt64, s0.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
-      (a.toNat + 8 ≤ t.userB.toNat + 152 ∨ t.userB.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ t.vaultB.toNat + 152 ∨ t.vaultB.toNat + 160 ≤ a.toNat) → t1.readU64 a = s4.readU64 a :=
-    fun a h0 h1 h2 h3 => rd_of h1 (fun x hx1 hx2 => X1.2.2.2.2.2 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))
+  -- words through the second call, the first call, the code before
+  have f2 : ∀ a : UInt64, s0.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → Clear a 8 t.vaultA t.userA →
+      t2.readU64 a = t1.readU64 a := fun a h0 ha hc => X2.rd (by omega) hc ha hsA hdA
+  have f1 : ∀ a : UInt64, s0.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → Clear a 8 t.userB t.vaultB →
+      t1.readU64 a = s4.readU64 a := fun a h0 ha hc => X1.rd (by omega) hc ha hsB hdB
   have f0 : ∀ a : UInt64, s0.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → s4.readU64 a = s0.readU64 a :=
     fun a h0 h1 => O4.rd h0 h1
-  obtain ⟨-, -, -, x1s, x1d, -⟩ := X1
-  obtain ⟨-, -, -, x2s, x2d, -⟩ := X2
+  -- what the calls' paths read, in `s4` and in `s0`
+  obtain ⟨pAB, -, pNB⟩ := paths_congr fr4 (abs0 t.userB (by omega) (by omega)) (abs0 t.user (by omega) (by omega))
+    (net + fee)
+  obtain ⟨-, -, pNA⟩ := paths_congr fr4 (abs0 t.vaultA (by omega) (by omega)) (abs0 t.vaultA (by omega) (by omega)) 0
+  obtain ⟨N1, M1⟩ := X1.native (src' := t.vaultA) (by simp only [tokNative]; lin) (by simp only [tokNative]; clr)
+    (by simp only [tokNative]; lin) hsB hdB
+  have bA : bytesAt t1.mem (t.auth + 8) 32 = bytesAt s0.mem (t.auth + 8) 32 :=
+    bytes_of (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))
+  have bP : bytesAt t1.mem (t.pool + 8) 32 = bytesAt s0.mem (t.pool + 8) 32 :=
+    bytes_of (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))
+  have bump : s4.readU8 (t.pool + 88 + 8) = s0.readU8 (t.pool + 88 + 8) := O4.rd8 (by omega)
+  obtain ⟨CM1, CA1⟩ := C1
+  obtain ⟨CM2, -⟩ := C2
+  obtain ⟨-, -, -, x1s, x1d, x1n, -, x1f⟩ := X1
+  obtain ⟨-, -, -, x2s, x2d, x2n, -, x2f⟩ := X2
   refine ⟨net, leg, fee, cr, bb, tr, {
     phase0 := ph, xOk := hx, yOk := hy, step := B1, split := S1, paidOk := hpaidOk, resBOk := hBn,
-    userPaid := ?_, vaultGot := ?_, vaultPaid := ?_, userGot := ?_, resA := T208, resB := T216,
+    userPaid := ?_, vaultGot := ?_, vaultPaid := ?_, userGot := ?_, paidChecked := ?_, gotChecked := ?_,
+    lamportsB := ?_, lamportsA := ?_, resA := T208, resB := T216,
     creatorOwed := T336, buybackOwed := T344, treasuryOwed := T352, fees := T368, volume := T360,
-    phase := ?_, frame := ?_, signer := ?_, stack := ?_, handler := ?_ }⟩
-  · rw [bal _ (by omega) (by omega), f2 _ (by omega) (by omega) (by omega) (by omega),
-      ← f0 _ (by omega) (by omega)]; exact x1s
-  · rw [bal _ (by omega) (by omega), f2 _ (by omega) (by omega) (by omega) (by omega), x1d,
-      f0 _ (by omega) (by omega)]
-  · rw [bal _ (by omega) (by omega), ← f0 _ (by omega) (by omega),
-      ← f1 _ (by omega) (by omega) (by omega) (by omega)]; exact x2s
-  · rw [bal _ (by omega) (by omega), x2d, f1 _ (by omega) (by omega) (by omega) (by omega),
-      f0 _ (by omega) (by omega)]
+    phase := ?_, frame := ?_, signer := ?_, stack := ?_, handler := ?_ }, hl⟩
+  · rw [bal (t.userB + 152) (by omega) (by omega), f2 (t.userB + 152) (by omega) (by omega) (by clr),
+      ← f0 (t.userB + 152) (by omega) (by omega)]; exact x1s
+  · rw [bal (t.vaultB + 152) (by omega) (by omega), f2 (t.vaultB + 152) (by omega) (by omega) (by clr), x1d,
+      f0 (t.vaultB + 152) (by omega) (by omega)]
+  · rw [bal (t.vaultA + 152) (by omega) (by omega), ← f0 (t.vaultA + 152) (by omega) (by omega),
+      ← f1 (t.vaultA + 152) (by omega) (by omega) (by clr)]; exact x2s
+  · rw [bal (t.userA + 152) (by omega) (by omega), x2d, f1 (t.userA + 152) (by omega) (by omega) (by clr),
+      f0 (t.userA + 152) (by omega) (by omega)]
+  · refine ⟨CM1.back (fun x hx => fr4 x ?_) (by omega) (by omega) (by omega), pAB.mp CA1⟩
+    unfold LaunchpadProofs.In at hx; simp only [UInt64.toNat_add, UInt64.reduceToNat] at hx; omega
+  · refine CM2.back (fun x hx => ?_) (by omega) (by omega) (by omega)
+    unfold LaunchpadProofs.In at hx; simp only [UInt64.toNat_add, UInt64.reduceToNat] at hx
+    exact m1 x (by omega) (by clr)
+  · intro hn
+    obtain ⟨a1, a2⟩ := x1n (pNB.mpr hn)
+    refine ⟨?_, ?_⟩
+    · rw [bal (t.userB + 72) (by omega) (by omega), f2 (t.userB + 72) (by omega) (by omega) (by clr),
+        ← f0 (t.userB + 72) (by omega) (by omega)]; exact a1
+    · rw [bal (t.vaultB + 72) (by omega) (by omega), f2 (t.vaultB + 72) (by omega) (by omega) (by clr), a2,
+        f0 (t.vaultB + 72) (by omega) (by omega)]
+  · intro hn
+    obtain ⟨a1, a2⟩ := x2n (N1.mpr (pNA.mpr hn))
+    refine ⟨?_, ?_⟩
+    · rw [bal (t.vaultA + 72) (by omega) (by omega), ← f0 (t.vaultA + 72) (by omega) (by omega),
+        ← f1 (t.vaultA + 72) (by omega) (by omega) (by clr)]; exact a1
+    · rw [bal (t.userA + 72) (by omega) (by omega), a2, f1 (t.userA + 72) (by omega) (by omega) (by clr),
+        f0 (t.userA + 72) (by omega) (by omega)]
   · show s'.mem _ = _
     rw [T257, lo2 _ (by omega) (by omega), ph]
-  · intro x hx o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12
-    rw [Tf x o5 o6 o7 o8 o9 o10 o11 o12]; exact ag2 x hx o1 o2 o3 o4
+  · intro x hx n1 n2 o5 o6 o7 o8 o9 o10 o11 o12
+    rw [Tf x o5 o6 o7 o8 o9 o10 o11 o12]
+    have n1' : ¬ MayAt s4.mem t.userB t.vaultB x := by
+      rwa [mayAt_congr fr4 (abs0 t.userB (by omega) (by omega)) x]
+    have n2' : ¬ MayAt t1.mem t.vaultA t.userA x := by
+      rw [M1 t.userA, mayAt_congr fr4 (abs0 t.vaultA (by omega) (by omega)) x]; exact n2
+    rw [x2f x (by omega) n2', x1f x (by omega) n1', fr4 x hx]
   · intro cs pid hA hn
-    have bA : bytesAt t1.mem (t.auth + 8) 32 = bytesAt s0.mem (t.auth + 8) 32 :=
-      bytes_of (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))
-    have bP : bytesAt t1.mem (t.pool + 8) 32 = bytesAt s0.mem (t.pool + 8) 32 :=
-      bytes_of (by omega) (fun x h1 h2 => lo1 x (by omega) (by omega))
-    have bump : s4.readU8 (t.pool + 88 + 8) = s0.readU8 (t.pool + 88 + 8) := O4.rd8 (by omega)
     have := D cs pid (hh1 ▸ hA) (by rw [bA]; exact hn)
     rwa [bA, bP, bump] at this
   · rw [Tsp]; constructor <;> omega
   · rw [Th]; exact hh2
-  
-
 
 /-- The surcharge now on the pool at `pool` (what `surchargeNow` computes): from its two parameters and the slots
 since its launch slot. -/
@@ -520,15 +530,17 @@ def surchargeAt (s : SvmState) (pool : Ptr) : UInt64 :=
 
 /-- Buy: the instruction data held `gross` (more than 0) and `minOut`; the eleven accounts passed `tradeAccounts`;
 and the buy is `Bought` at the curve fee plus the surcharge now. -/
-theorem buy_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
+theorem buy_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : ByteArray → Prop}
     (hsp : 1200 ≤ s.stackSp.toNat)
     (hL : TradeOk s progId (walkTrade s a0) → TradeLayout s (walkTrade s a0))
-    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hP : MintLocal P s (walkTrade s a0).mint)
+    (hT : TransferSpecAll s.cpiHandler tokenProgramKey)
+    (hT22 : TransferSpec P s.cpiHandler token2022Key) (hP : MintLocal P s (walkTrade s a0).mint)
     (h : buy a0 progId ixPtr ixLen s = .ok u s') :
     17 ≤ ixLen ∧ TradeOk s progId (walkTrade s a0) ∧ 0 < s.readU64 (ixPtr + 1) ∧
     ∃ out net leg fee cr bb tr, Bought s s' (walkTrade s a0) (s.readU64 (ixPtr + 1)) (s.readU64 (ixPtr + 9))
-      (surchargeAt s (walkTrade s a0).pool) out net leg fee cr bb tr := by
+      (surchargeAt s (walkTrade s a0).pool) out net leg fee cr bb tr ∧
+      Ends s s' (event 2 1 (net + fee) out fee) := by
+  have h0 := h
   unfold buy at h
   obtain ⟨_, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hlen, e1⟩ := require_ok h1
@@ -554,9 +566,11 @@ theorem buy_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : M
   obtain ⟨r, s5, h5, k5⟩ := bind_ok k4
   obtain ⟨-, e5⟩ := pure_ok k5
   subst s'
-  have := curveBuy_ok o4 (by have := o4.2.1; omega) (by omega) L hok.tokenProg hok.tok22 hT hT22 hP h5
+  obtain ⟨net, leg, fee, cr, bb, tr, B, hl⟩ :=
+    curveBuy_ok o4 (by have := o4.2.1; omega) (by omega) L hok.tokenProg hok.tok22 hT hT22 hP h5
   refine ⟨UInt64.le_iff_toNat_le.mp (by simpa using hlen), hok,
-    UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true hg), r, this⟩
+    UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true hg), r, net, leg, fee, cr, bb, tr, B,
+    Logs.ends' (logs_buy _ _ _ _) h0 hl⟩
 
 /-- The walk's first eleven accounts, from an input the runtime laid out with eleven accounts, none a duplicate:
 where `TradeLayout` says. -/
@@ -574,27 +588,30 @@ theorem tradeLayout_of {s : SvmState} {progId : Ptr} (hP' : Spec.InputLaidOut s)
     (hP'.2 k (by unfold nAcc at hn'; omega)).2 (by unfold nAcc at hn'; omega) hd
   have gap := (acc_next hP' (k := 3) (by omega)).2 d3
   unfold Spec.InRegion at r0 r10
-  exact ⟨by rw [hsp]; simp; exact Nat.le_trans (by decide) r0.1, g 0 (by omega) d0, g 1 (by omega) d1,
+  exact ⟨len 3 (by omega) d3,
+    by rw [hsp]; simp; exact Nat.le_trans (by decide) r0.1, g 0 (by omega) d0, g 1 (by omega) d1,
     g 2 (by omega) d2, gap, g 4 (by omega) d4, g 5 (by omega) d5, g 6 (by omega) d6, g 7 (by omega) d7,
     g 8 (by omega) d8, Nat.le_trans (Nat.le_add_right _ _) (g 9 (by omega) d9), r10.2,
     UInt64.le_iff_toNat_le.mpr (by have := len 5 (by omega) d5; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 6 (by omega) d6; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 7 (by omega) d7; simp only [UInt64.reduceToNat]; exact this),
-    UInt64.le_iff_toNat_le.mpr (by have := len 8 (by omega) d8; simp only [UInt64.reduceToNat]; exact this)⟩
+    UInt64.le_iff_toNat_le.mpr (by have := len 8 (by omega) d8; simp only [UInt64.reduceToNat]; exact this),
+    len 4 (by omega) d4⟩
 
 /-- The entrypoint: every successful run whose instruction is Buy (byte 5), on an input the runtime laid out,
 from the loader's stack, with SPL Token as specified and Token-2022 as specified for mints with a property `P`
 of their own data that the launch's mint (account 3) has. The accounts are the walk's first eleven
 (`walkTrade s 0x400000008`: `acc s 0` … `acc s 10`); the instruction data `gross` at byte 1, `minOut` at 9. -/
-theorem entrypoint_buy {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
+theorem entrypoint_buy {s s' : SvmState} {u : Unit} {P : ByteArray → Prop}
     (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 5)
     (hP : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
-    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hPm : MintLocal P s (acc s 3)) :
+    (hT : TransferSpecAll s.cpiHandler tokenProgramKey)
+    (hT22 : TransferSpec P s.cpiHandler token2022Key) (hPm : MintLocal P s (acc s 3)) :
     nAcc s = 11 ∧ 17 ≤ s.readU64 (ixAt s) ∧ TradeOk s (progIdOf s) (walkTrade s 0x400000008) ∧
     0 < s.readU64 (ixAt s + 8 + 1) ∧
     ∃ out net leg fee cr bb tr, Bought s s' (walkTrade s 0x400000008) (s.readU64 (ixAt s + 8 + 1))
-      (s.readU64 (ixAt s + 8 + 9)) (surchargeAt s (acc s 1)) out net leg fee cr bb tr := by
+      (s.readU64 (ixAt s + 8 + 9)) (surchargeAt s (acc s 1)) out net leg fee cr bb tr ∧
+      Ends s s' (event 2 1 (net + fee) out fee) := by
   have hP' := hP
   entry_intro h hop s hlen hn
   have hn' : (nAcc s).toNat = 11 := by unfold nAcc; rw [hn]; rfl

@@ -8,11 +8,13 @@ import Launchpad.Program
 About the functions `Launchpad.Program` is compiled from, as lean-svm runs them, in the style of
 `LeanAmm.Verify` (whose stepping lemmas these proofs reuse):
 
-* `feeSplit_ok`: the fee is `⌈leg · bps / 10 000⌉`, so never less than the exact fee; the creator's,
-  buyback's and treasury's shares add up to it exactly; the treasury gets the buyback's share or one
-  lamport more; the creator gets no more than their rate.
-* `surcharge_le`, `surcharge_zero`, `surcharge_antitone`: the anti-snipe surcharge is at most its
-  start, never rises from one slot to the next, and is 0 from `snipeSlots` on.
+* `feeSplit_ok`: the rates were checked (the fee's at most 10 000 bps, the creator's at most the fee's); the fee
+  is `⌈leg · bps / 10 000⌉`, so never less than the exact fee; the creator gets exactly `⌊leg · creatorBps /
+  10 000⌋`, the buyback half of the rest rounded down, the treasury the rest (the buyback's share or one lamport
+  more); the three add up to the fee exactly.
+* `surcharge_eq`: the anti-snipe surcharge is `⌊start · (slots − elapsed) / slots⌋` before `slots`, 0 from then on;
+  `surcharge_le`, `surcharge_zero`, `surcharge_antitone`: so it is at most its start, never rises from one slot to
+  the next, and is 0 from `snipeSlots` on.
 * `curveSellStep_ok`: a sale takes from the reserve exactly `⌊x · t / (y + t)⌋`, never more than it
   holds, and leaves the curve's effective product no lower.
 * `curveBuyStep_ok`: a buy sells at least one token and at least the buyer's minimum, never more than the
@@ -59,10 +61,16 @@ theorem feeSplit_ok (leg feeBps creatorBps : UInt64) (s s' : SvmState) (fee c b 
     leg.toNat * feeBps.toNat ≤ fee.toNat * 10000 ∧
     c.toNat + b.toNat + t.toNat = fee.toNat ∧
     (t.toNat = b.toNat ∨ t.toNat = b.toNat + 1) ∧
-    c.toNat ≤ leg.toNat * creatorBps.toNat / 10000 := by
+    c.toNat = leg.toNat * creatorBps.toNat / 10000 ∧
+    b.toNat = (fee.toNat - c.toNat) / 2 ∧
+    feeBps.toNat ≤ 10000 ∧ creatorBps.toNat ≤ feeBps.toNat := by
   unfold feeSplit at h
   obtain ⟨_, s1, h1, k1⟩ := bind_ok h
-  obtain ⟨_, rfl⟩ := require_ok h1
+  obtain ⟨hr, rfl⟩ := require_ok h1
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
+  obtain ⟨hr1, hr2⟩ := hr
+  have hr1' : feeBps.toNat ≤ 10000 := UInt64.le_iff_toNat_le.mp hr1
+  have hr2' : creatorBps.toNat ≤ feeBps.toNat := UInt64.le_iff_toNat_le.mp hr2
   obtain ⟨f, s2, h2, k2⟩ := bind_ok k1
   obtain ⟨_, hf, hsp2⟩ := mulDiv64Ceil_ok 32 hsp (by omega) h2
   obtain ⟨c0, s3, h3, k3⟩ := bind_ok k2
@@ -71,11 +79,14 @@ theorem feeSplit_ok (leg feeBps creatorBps : UInt64) (s s' : SvmState) (fee c b 
   simp only [Prod.mk.injEq] at hpure
   obtain ⟨rfl, rfl, rfl, rfl⟩ := hpure
   simp only [show (10000 : UInt64).toNat = 10000 from rfl] at hf hc0
+  -- the creator's share at their rate is at most the fee (their rate is at most the fee's)
+  have hc0f : c0 ≤ f := by
+    apply UInt64.le_iff_toNat_le.mpr
+    rw [hc0, hf]
+    exact Nat.div_le_div_right (Nat.le_trans (Nat.mul_le_mul_left _ hr2') (Nat.le_add_right _ _))
+  have hcr0 : (if c0 ≤ f then c0 else f) = c0 := if_pos hc0f
   -- the creator's share, at most the fee
-  have hcle : (if c0 ≤ f then c0 else f) ≤ f := by
-    split
-    · assumption
-    · exact UInt64.le_refl f
+  have hcle : (if c0 ≤ f then c0 else f) ≤ f := by rw [hcr0]; exact hc0f
   have hcN : (if c0 ≤ f then c0 else f).toNat ≤ f.toNat := UInt64.le_iff_toNat_le.mp hcle
   have hcc0 : (if c0 ≤ f then c0 else f).toNat ≤ c0.toNat := by
     split
@@ -87,12 +98,13 @@ theorem feeSplit_ok (leg feeBps creatorBps : UInt64) (s s' : SvmState) (fee c b 
   have hble : (f - cr) / 2 ≤ f - cr := UInt64.le_iff_toNat_le.mpr (by rw [hb, hp]; omega)
   have ht : (f - cr - (f - cr) / 2).toNat = (f.toNat - cr.toNat) - (f.toNat - cr.toNat) / 2 := by
     rw [UInt64.toNat_sub_of_le _ _ hble, hb, hp]
-  refine ⟨hf, ?_, ?_, ?_, ?_⟩
+  rw [hcr0] at hcr
+  subst hcr
+  refine ⟨hf, ?_, ?_, ?_, hc0, hb, hr1', hr2'⟩
   · rw [hf]; have := Nat.div_add_mod (leg.toNat * feeBps.toNat + 9999) 10000
     have := Nat.mod_lt (leg.toNat * feeBps.toNat + 9999) (by omega : 10000 > 0); omega
   · rw [ht, hb]; omega
   · rw [ht, hb]; omega
-  · rw [← hc0]; exact hcc0
 
 /-! ## The anti-snipe surcharge (its parameters are u16 in the pool, so the product fits) -/
 
@@ -146,6 +158,26 @@ theorem surcharge_antitone (start slots elapsed : UInt64) (hs : start.toNat < 65
       fits _ (by omega), fits _ (by omega)]
     exact Nat.div_le_div_right (Nat.mul_le_mul_left _ (by omega))
 
+/-- The surcharge, exactly, for the u16 parameters a pool stores: `start · (slots − elapsed) / slots` rounded down
+while `elapsed < slots`, and 0 from `slots` on (so always 0 when `slots` is 0). -/
+theorem surcharge_eq (start slots elapsed : UInt64) (hs : start.toNat < 65536) (hn : slots.toNat < 65536) :
+    (surcharge start slots elapsed).toNat =
+      if slots.toNat ≤ elapsed.toNat then 0 else start.toNat * (slots.toNat - elapsed.toNat) / slots.toNat := by
+  unfold surcharge
+  by_cases he : slots ≤ elapsed
+  · have := UInt64.le_iff_toNat_le.mp he
+    simp [he, this]
+  · have he' : elapsed.toNat < slots.toNat := UInt64.lt_iff_toNat_lt.mp (UInt64.not_le.mp he)
+    have hsub : (slots - elapsed).toNat = slots.toNat - elapsed.toNat :=
+      UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))
+    have hmul : (start * (slots - elapsed)).toNat = start.toNat * (slots.toNat - elapsed.toNat) := by
+      rw [UInt64.toNat_mul, hsub]
+      apply Nat.mod_eq_of_lt
+      have : start.toNat * (slots.toNat - elapsed.toNat) ≤ 65535 * 65535 := Nat.mul_le_mul (by omega) (by omega)
+      omega
+    rw [if_neg (show ¬ (elapsed ≥ slots) from he), if_neg (show ¬ (slots.toNat ≤ elapsed.toNat) by omega),
+      UInt64.toNat_div, hmul]
+
 /-- `feeSplit`'s fee, and the stack it leaves (for chaining it inside other steps). -/
 theorem feeSplit_fee (leg feeBps creatorBps : UInt64) (s s' : SvmState) (fee c b t : UInt64)
     (n : Nat) (hsp : n ≤ s.stackSp.toNat) (h16 : 16 ≤ n)
@@ -177,7 +209,8 @@ theorem ceil_mul_ge (a d : Nat) (hd : 0 < d) : (a + d - 1) / d * d ≥ a := by
 for sale and at least the buyer's minimum; the curve's effective product `x · y` never falls; and either
 it is an ordinary buy (the fee on `gross` rounded up, the rest in, `⌊y · net / (x + net)⌋` out, fewer than
 are left) or it is the final buy (every token left, for exactly `⌈x · real / (y − real)⌉`, which with its
-fee is within what the buyer offered). -/
+fee is within what the buyer offered, for more than 0, taken only when the ordinary quote on `gross` would have
+sold every token left). The branch is the program's: the ordinary quote below what is left, or not. -/
 theorem curveBuyStep_ok (x y real gross feeBps creatorBps minOut out net leg : UInt64) (s s' : SvmState)
     (hsp : 64 ≤ s.stackSp.toNat)
     (h : curveBuyStep x y real gross feeBps creatorBps minOut s = .ok (out, net, leg) s') :
@@ -188,7 +221,9 @@ theorem curveBuyStep_ok (x y real gross feeBps creatorBps minOut out net leg : U
         out.toNat = y.toNat * net.toNat / (x.toNat + net.toNat)) ∨
      (out = real ∧ leg = net ∧
         net.toNat = (x.toNat * real.toNat + (y.toNat - real.toNat) - 1) / (y.toNat - real.toNat) ∧
-        net.toNat + (net.toNat * feeBps.toNat + 9999) / 10000 ≤ gross.toNat)) := by
+        net.toNat + (net.toNat * feeBps.toNat + 9999) / 10000 ≤ gross.toNat ∧ 0 < net.toNat ∧
+        real.toNat ≤ y.toNat * (gross.toNat - (gross.toNat * feeBps.toNat + 9999) / 10000) /
+          (x.toNat + (gross.toNat - (gross.toNat * feeBps.toNat + 9999) / 10000)))) := by
   unfold curveBuyStep at h
   obtain ⟨_, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hc1, rfl⟩ := require_ok h1
@@ -237,7 +272,11 @@ theorem curveBuyStep_ok (x y real gross feeBps creatorBps minOut out net leg : U
     have hexp : (x.toNat + need.toNat) * (y.toNat - real.toNat) =
         x.toNat * (y.toNat - real.toNat) + need.toNat * (y.toNat - real.toNat) := Nat.add_mul _ _ _
     have hsub : x.toNat * (y.toNat - real.toNat) = x.toNat * y.toNat - x.toNat * real.toNat := Nat.mul_sub _ _ _
-    refine ⟨hreal0', Nat.le_refl _, hmin', hyr', by omega, Or.inr ⟨rfl, rfl, hneed, ?_⟩⟩
+    have hge2 : real.toNat ≤ y.toNat * (gross.toNat - (gross.toNat * feeBps.toNat + 9999) / 10000) /
+        (x.toNat + (gross.toNat - (gross.toNat * feeBps.toNat + 9999) / 10000)) := by
+      rw [← hfee, ← hnet, ← htot, ← ho]; exact hge'
+    refine ⟨hreal0', Nat.le_refl _, hmin', hyr', by omega, Or.inr ⟨rfl, rfl, hneed, ?_,
+      UInt64.lt_iff_toNat_lt.mp hn0, hge2⟩⟩
     rw [← hfee2]; omega
   · -- an ordinary buy
     rename_i hlt
@@ -269,10 +308,12 @@ theorem curveSellStep_ok (x y realSol tokens gross : UInt64) (s s' : SvmState) (
     (h : curveSellStep x y realSol tokens s = .ok gross s') :
     gross.toNat = x.toNat * tokens.toNat / (y.toNat + tokens.toNat) ∧
     0 < gross.toNat ∧ gross.toNat ≤ realSol.toNat ∧
-    (x.toNat - gross.toNat) * (y.toNat + tokens.toNat) ≥ x.toNat * y.toNat := by
+    (x.toNat - gross.toNat) * (y.toNat + tokens.toNat) ≥ x.toNat * y.toNat ∧
+    0 < tokens.toNat ∧ y.toNat + tokens.toNat < 2 ^ 64 := by
   unfold curveSellStep at h
   obtain ⟨_, s1, h1, k1⟩ := bind_ok h
-  obtain ⟨_, rfl⟩ := require_ok h1
+  obtain ⟨htk, rfl⟩ := require_ok h1
+  simp only [decide_eq_true_eq] at htk
   obtain ⟨total, s2, h2, k2⟩ := bind_ok k1
   obtain ⟨ht, rfl⟩ := checkedAdd64_ok h2
   obtain ⟨g, s3, h3, k3⟩ := bind_ok k2
@@ -283,7 +324,8 @@ theorem curveSellStep_ok (x y realSol tokens gross : UInt64) (s s' : SvmState) (
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
   obtain ⟨hpos, hle⟩ := hc
   rw [ht] at hg hd
-  refine ⟨hg, UInt64.lt_iff_toNat_lt.mp hpos, UInt64.le_iff_toNat_le.mp hle, ?_⟩
+  refine ⟨hg, UInt64.lt_iff_toNat_lt.mp hpos, UInt64.le_iff_toNat_le.mp hle, ?_, UInt64.lt_iff_toNat_lt.mp htk,
+    by rw [← ht]; exact total.toNat_lt⟩
   -- (x − ⌊x·t/(y+t)⌋)·(y+t) ≥ x·(y+t) − x·t = x·y
   have hfloor : g.toNat * (y.toNat + tokens.toNat) ≤ x.toNat * tokens.toNat := by
     rw [hg]; exact Nat.div_mul_le_self _ _

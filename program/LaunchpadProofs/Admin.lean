@@ -168,10 +168,10 @@ theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u
   cases h
 
 /-- The entrypoint: every successful run whose instruction is SetLeanPool (byte 3), for the input walk's
-accounts (admin, Config, pool). -/
+accounts (admin, Config, pool); the instruction data holds at least its opcode byte. -/
 theorem entrypoint_setLeanPool {s s' : SvmState} {u : Unit}
     (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 3) :
-    nAcc s = 3 ∧ AdminOk s (acc s 0) (progIdOf s) ∧ s.readU8 (acc s 2) = 0xFF ∧
+    nAcc s = 3 ∧ 1 ≤ s.readU64 (ixAt s) ∧ AdminOk s (acc s 0) (progIdOf s) ∧ s.readU8 (acc s 2) = 0xFF ∧
     PoolRead s (acc s 2) (progIdOf s) ∧
     s.readU64 (acc s 1 + 88 + 144) = 0 ∧ s.readU64 (acc s 1 + 88 + 152) = 0 ∧
     s.readU64 (acc s 1 + 88 + 160) = 0 ∧ s.readU64 (acc s 1 + 88 + 168) = 0 ∧
@@ -184,7 +184,7 @@ theorem entrypoint_setLeanPool {s s' : SvmState} {u : Unit}
   have e1 : acc s 1 = Spec.nextAcc s 17179869192 := rfl
   have e2 : acc s 2 = Spec.nextAcc s (Spec.nextAcc s 17179869192) := rfl
   simp only [nAcc, ixAt, acc, progIdOf, e1, e2, UInt64.reduceAdd] at *
-  exact ⟨hn, g⟩
+  exact ⟨hn, hlen, g⟩
 
 /-- The entrypoint: every successful run whose instruction is SetRole (byte 2), for the input walk's
 accounts (admin, Config, the new holder of the role). -/

@@ -1,4 +1,5 @@
 import Kit
+import LaunchpadProofs.Omega
 
 set_option linter.unusedSimpArgs false
 

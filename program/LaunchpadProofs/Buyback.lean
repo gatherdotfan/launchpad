@@ -1,4 +1,7 @@
 import LaunchpadProofs.InitConfig
+import LaunchpadProofs.Keeps
+
+set_option launchpad.aomega true
 
 /-!
 # BuybackAndBurn, whole (Layer 2)
@@ -14,8 +17,10 @@ Config's totals rose by the SOL, the LEAN and one buyback, and the time of the l
 (`KeepsClock`: no call in between moves it); nothing else above the stack changed (`BuybackDone`).
 `entrypoint_buybackAndBurn` states it from the entrypoint (byte 14, 13 accounts).
 
-Assumed, as hypotheses: SPL Token's `TransferChecked` (`TransferCheckedSpec`), and Token-2022's `TransferChecked`
-and `BurnChecked` for the LEAN mint (`TransferCheckedSpecFor P`, `BurnCheckedSpecFor P`, `MintLocal P`).
+Assumed, as hypotheses: SPL Token's `TransferChecked` (`TransferSpecAll`), and Token-2022's `TransferChecked` and
+`BurnChecked` on mints whose bytes have some property `P` (`TransferSpec P`, `TokenBurnCheckedSpec P`), the LEAN
+mint having it (`MintLocal P`). Both contracts have the owner and delegate paths; the burn also the path on which
+the account is `Unowned` (owned by the System program or the incinerator) and no authority is checked.
 -/
 
 namespace LaunchpadProofs
@@ -180,6 +185,7 @@ theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
     (s'.readU64 (c + 320)).toNat = (t.readU64 (c + 320)).toNat + l.toNat ∧
     (s'.readU64 (c + 328)).toNat = (t.readU64 (c + 328)).toNat + 1 ∧
     s'.readU64 (c + 304) = t.unixTimestamp ∧ s'.cpiHandler = t.cpiHandler ∧
+    (∃ L, s'.logs = L ++ event 6 v l t.unixTimestamp 0) ∧ s'.stackSp.toNat + 40 = t.stackSp.toNat ∧
     ∀ x : UInt64, t.stackSp.toNat ≤ x.toNat → Outside x (d + 208) → Outside x (d + 216) → Outside x (d + 360) →
       Outside x (c + 312) → Outside x (c + 320) → Outside x (c + 328) → Outside x (c + 304) →
       s'.mem x = t.mem x := by
@@ -191,7 +197,7 @@ theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
   obtain ⟨_, t5, h5, h⟩ := bind_ok h; obtain ⟨w5, hw5, o5, rfl⟩ := addAt_ok' h5
   obtain ⟨_, t6, h6, h⟩ := bind_ok h; obtain ⟨w6, hw6, o6, rfl⟩ := addAt_ok' h6
   obtain ⟨now, t7, h7, h⟩ := bind_ok h
-  obtain ⟨hnow, O7, -⟩ := currentTime_ok (by simpa only [stackSp_writeU64] using hsp) h7
+  obtain ⟨hnow, O7, sp7⟩ := currentTime_ok (by simpa only [stackSp_writeU64] using hsp) h7
   obtain ⟨_, t8, h8, h⟩ := bind_ok h; simp only [store64_run, SvmStep.ok.injEq] at h8; obtain ⟨-, rfl⟩ := h8
   simp only [log64_run, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h
   simp only [logs_readU64, logs_mem, logs_cpiHandler]
@@ -216,7 +222,7 @@ theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
   have R7 : ∀ a : UInt64, t.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → t7.readU64 a = _ :=
     fun a h1 h2 => O7.rd (by simpa only [stackSp_writeU64] using h1) h2
   try simp only [logs_readU64, logs_mem, logs_cpiHandler]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨_, rfl⟩, ?_, ?_⟩
   · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
     simp (disch := omega) only [rd_same, rd_apart]
   · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
@@ -232,79 +238,57 @@ theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
     rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl] at *; omega
   · exact rd_same _ _ _
   · simp only [cpiHandler_writeU64]; rw [O7.1.handler]; simp only [cpiHandler_writeU64]
+  · omega
   · intro x hx o0 o1 o2 o3 o4 o5 o6
     rw [mem_apart o6 (by omega), O7.2.2 x (by simpa only [stackSp_writeU64] using hx)]
     simp (disch := first | assumption | omega) only [mem_apart]
 
 /-! ## The token program's `BurnChecked` -/
 
-/-- Token `BurnChecked(amount, decimals)` (instruction 15, infos `[account, mint, authority]`), when it succeeds,
-for mints whose data satisfy `P`: what `Burn` checks and does (`Kit.BurnDone`: the account is of the mint and
-owned by the authority, holds the amount, the supply covers it; the balance and the supply fall by it, nothing else
-written), and the decimals given are the mint's. -/
-def BurnCheckedSpecFor (P : Mem → UInt64 → UInt64 → Prop) (h : Mem → CpiInvocation → UInt64 × Mem)
-    (tokenProgram : UInt64 × UInt64 × UInt64 × UInt64) : Prop :=
-  ∀ mem inv acct mint auth rest,
-    key { mem := mem } inv.progKeyPtr = tokenProgram → 10 ≤ inv.dataLen → mem inv.dataPtr = 15 →
-    inv.infos = acct :: mint :: auth :: rest → P mem mint.dataPtr mint.dataLen → (h mem inv).1 = 0 →
-    BurnDone mem inv acct mint auth (h mem inv).2 ∧ mem (mint.dataPtr + 44) = mem (inv.dataPtr + 9)
-
-theorem sysInvokeSignedC_burnChecked {ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64} {s s' : SvmState}
-    {K : UInt64 × UInt64 × UInt64 × UInt64} {P : Mem → UInt64 → UInt64 → Prop} {inv : CpiInvocation}
+/-- A `BurnChecked` that succeeds through `sysInvokeSignedC`, under `TokenBurnCheckedSpec P` for a mint whose
+bytes have `P`: the decimals given are the mint's, and what `sysInvoke_burnX` gives. -/
+theorem sysInvoke_burnCheckedX {ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64} {s s' : SvmState}
+    {K : UInt64 × UInt64 × UInt64 × UInt64} {P : ByteArray → Prop} {inv : CpiInvocation}
     {acct mint auth : CpiAccountInfo} {rest : List CpiAccountInfo}
-    (hT : BurnCheckedSpecFor P s.cpiHandler K)
+    (hT : TokenBurnCheckedSpec P s.cpiHandler K)
     (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s')
     (hinv : inv = decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen)
     (hprog : key s inv.progKeyPtr = K) (hlen : 10 ≤ inv.dataLen) (hop : s.mem inv.dataPtr = 15)
-    (hinfos : inv.infos = acct :: mint :: auth :: rest) (hP : P s.mem mint.dataPtr mint.dataLen)
-    (hap : Apart (acct.dataPtr + 64) (mint.dataPtr + 36))
+    (hinfos : inv.infos = acct :: mint :: auth :: rest) (hP : P (bytesAt s.mem mint.dataPtr mint.dataLen.toNat))
     (hmax : acct.dataLen ≤ 10485760 ∧ mint.dataLen ≤ 10485760) :
-    bytesAt s.mem acct.dataPtr 32 = bytesAt s.mem mint.keyPtr 32 ∧
-    bytesAt s.mem (acct.dataPtr + 32) 32 = bytesAt s.mem auth.keyPtr 32 ∧
     s.mem (mint.dataPtr + 44) = s.mem (inv.dataPtr + 9) ∧
-    (s.readU64 (inv.dataPtr + 1)).toNat ≤ (s.readU64 (acct.dataPtr + 64)).toNat ∧
+    bytesAt s.mem acct.dataPtr 32 = bytesAt s.mem mint.keyPtr 32 ∧
+    82 ≤ mint.dataLen ∧ s.mem (mint.dataPtr + 45) = 1 ∧
+    (Unowned s.mem acct.dataPtr ∨ AuthOk s.mem acct.dataPtr auth.keyPtr (s.readU64 (inv.dataPtr + 1))) ∧
+    (s.readU64 (inv.dataPtr + 1)).toNat ≤ (s.readU64 (acct.dataPtr + tokBalance)).toNat ∧
     (s.readU64 (inv.dataPtr + 1)).toNat ≤ (s.readU64 (mint.dataPtr + 36)).toNat ∧
-    (s'.readU64 (acct.dataPtr + 64)).toNat = (s.readU64 (acct.dataPtr + 64)).toNat - (s.readU64 (inv.dataPtr + 1)).toNat ∧
-    (s'.readU64 (mint.dataPtr + 36)).toNat = (s.readU64 (mint.dataPtr + 36)).toNat - (s.readU64 (inv.dataPtr + 1)).toNat ∧
-    (∀ x, Outside x (acct.dataPtr + 64) → Outside x (mint.dataPtr + 36) → s'.mem x = s.mem x) := by
+    (s'.readU64 (acct.dataPtr + tokBalance)).toNat =
+      (s.readU64 (acct.dataPtr + tokBalance)).toNat - (s.readU64 (inv.dataPtr + 1)).toNat ∧
+    (s'.readU64 (mint.dataPtr + 36)).toNat =
+      (s.readU64 (mint.dataPtr + 36)).toNat - (s.readU64 (inv.dataPtr + 1)).toNat ∧
+    (¬ Unowned s.mem acct.dataPtr → DelegatePath s.mem acct.dataPtr auth.keyPtr →
+      (s'.readU64 (acct.dataPtr + tokAllowance)).toNat =
+        (s.readU64 (acct.dataPtr + tokAllowance)).toNat - (s.readU64 (inv.dataPtr + 1)).toNat) ∧
+    (∀ x, ¬ BurnMay acct mint x → s'.mem x = s.mem x) := by
   obtain ⟨h0, -⟩ := sysInvoke_ran h
-  subst hinv
-  obtain ⟨⟨c1, c2, wa, wm, la, lm, le1, le2, hm⟩, dec⟩ :=
-    hT s.mem _ acct mint auth rest hprog hlen hop hinfos hP h0
-  have hin1 : acct ∈ (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen).infos := by
-    rw [hinfos]; simp
-  have hin2 : mint ∈ (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen).infos := by
-    rw [hinfos]; simp
-  obtain ⟨r1, r2, fr⟩ := sysInvoke_twoWords h hm
-    (fun k hk => writable_field hin1 wa (by have := UInt64.le_iff_toNat_le.mp la; simp at this ⊢; omega) hmax.1 hk)
-    (fun k hk => writable_field hin2 wm (by have := UInt64.le_iff_toNat_le.mp lm; simp at this ⊢; omega) hmax.2 hk)
-    hap
-  have rr : ∀ p, rd s.mem p = s.readU64 p := fun _ => rfl
-  simp only [rr] at le1 le2 r1 r2
-  rw [r1, r2, sub_toNat le1, sub_toNat le2]
-  exact ⟨c1, c2, dec, le1, le2, rfl, rfl, fr⟩
+  have h0' : (s.cpiHandler s.mem inv).1 = 0 := by rw [hinv]; exact h0
+  obtain ⟨hD, dec⟩ := hT s.mem inv acct mint auth rest hprog hlen hop hinfos hP h0'
+  exact ⟨dec, sysInvoke_burnX h hinv hinfos hD hmax⟩
 
 set_option maxHeartbeats 16000000 in
 /-- `burnSigned`: `BurnChecked` of `amt` from `acct`, signed for `auth` (`["auth", ks, bump]`), through a token
-program behaving as `BurnCheckedSpecFor` says for the mint. -/
+program behaving as `TokenBurnCheckedSpec P` says, on a mint whose bytes have `P`: the decimals given are the
+mint's, and the burn is `Burnt` above the stack (on whichever of the three paths the token program took). -/
 theorem burnSigned_ok {tp acct mint auth ks : Ptr} {amt : UInt64} {dec bump : UInt8} {s s' : SvmState} {u : Unit}
-    {K : UInt64 × UInt64 × UInt64 × UInt64} {P : Mem → UInt64 → UInt64 → Prop}
+    {K : UInt64 × UInt64 × UInt64 × UInt64} {P : ByteArray → Prop}
     (hsp : 1000 ≤ s.stackSp.toNat) (htp : AboveStack s.stackSp tp) (hacct : AboveStack s.stackSp acct)
     (hmint : AboveStack s.stackSp mint) (hauth : AboveStack s.stackSp auth)
-    (hT : BurnCheckedSpecFor P s.cpiHandler K) (hprog : key s (tp + 8) = K)
-    (hap : Apart (acct + 152) (mint + 124))
+    (hT : TokenBurnCheckedSpec P s.cpiHandler K) (hprog : key s (tp + 8) = K)
     (hmax : s.readU64 (acct + 80) ≤ 10485760 ∧ s.readU64 (mint + 80) ≤ 10485760)
-    (hP : ∀ m : Mem, (∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → m x = s.mem x) →
-      P m (mint + 88) (s.readU64 (mint + 80)))
+    (hP : MintLocal P s mint)
     (h : burnSigned tp acct mint auth amt dec ks bump s = .ok u s') :
-    s'.stackSp = s.stackSp - 464 ∧ s'.cpiHandler = s.cpiHandler ∧
-    bytesAt s.mem (acct + 88) 32 = bytesAt s.mem (mint + 8) 32 ∧
-    bytesAt s.mem (acct + 120) 32 = bytesAt s.mem (auth + 8) 32 ∧ s.mem (mint + 132) = dec ∧
-    amt.toNat ≤ (s.readU64 (acct + 152)).toNat ∧ amt.toNat ≤ (s.readU64 (mint + 124)).toNat ∧
-    (s'.readU64 (acct + 152)).toNat = (s.readU64 (acct + 152)).toNat - amt.toNat ∧
-    (s'.readU64 (mint + 124)).toNat = (s.readU64 (mint + 124)).toNat - amt.toNat ∧
-    ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (acct + 152) → Outside x (mint + 124) →
-      s'.mem x = s.mem x := by
+    s'.stackSp = s.stackSp - 464 ∧ s'.cpiHandler = s.cpiHandler ∧ s.mem (mint + 132) = dec ∧
+    Burnt s s' 0 s.stackSp acct mint auth amt := by
   unfold burnSigned setAcc authSigner storeU64 storeU8 storeU32 stackAlloc at h
   simp only [UInt64.add_assoc, UInt64.reduceAdd, UInt64.reduceMul, bind_assoc', UInt64.mul_zero] at h
   obtain ⟨_, _, h1, h⟩ := bind_ok h
@@ -359,38 +343,61 @@ theorem burnSigned_ok {tp acct mint auth ks : Ptr} {amt : UInt64} {dec bump : UI
   have e8 : (tp + 8).toNat = tp.toNat + 8 := by lin
   have r80a := R0 (acct + 80) (by omega) (by omega)
   have r80m := R0 (mint + 80) (by omega) (by omega)
-  obtain ⟨d1, d2, dd, l1, l2, b1, b2, fr⟩ := sysInvokeSignedC_burnChecked (s := t1) (by rw [H1, T0h]; exact hT) I1
-    D1.symm
+  have RS : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → t1.readU64 a = s.readU64 a :=
+    fun a h1 h2 => rd_of h2 fun x _ _ => TS x (by omega)
+  have em88 : (mint + 88).toNat = mint.toNat + 88 := by lin
+  have hml : (s.readU64 (mint + 80)).toNat ≤ 10485760 := by
+    have := UInt64.le_iff_toNat_le.mp hmax.2; simpa using this
+  have hP1 : P (bytesAt t1.mem (mint + 88) (s.readU64 (mint + 80)).toNat) := by
+    have := hP.move (t := t1) (RS (mint + 80) (by omega) (by omega)) (by omega) (fun x h1 h2 => TS x (by omega))
+    unfold MintLocal at this; rwa [RS (mint + 80) (by omega) (by omega)] at this
+  obtain ⟨dd, q1, ql, qi, qa, l1, l2, b1, b2, qw, fr⟩ := sysInvoke_burnCheckedX (s := t1)
+    (by rw [H1, T0h]; exact hT) I1 D1.symm
     (by rw [← hprog]; exact key_of (p := tp + 8) (by omega) fun x a _ => TS x (by omega))
     (UInt64.le_refl _) (by rw [F1 _ (Or.inr (by lin)), T0op]) rfl
-    (by simp only [infoAt]; rw [r80m]; exact hP t1.mem TS)
-    (by simp only [infoAt, UInt64.add_assoc, UInt64.reduceAdd]; exact hap)
+    (by simp only [infoAt]; rw [r80m]; exact hP1)
     (by simp only [infoAt]; rw [r80a, r80m]; exact hmax)
-  simp only [infoAt, UInt64.add_assoc, UInt64.reduceAdd] at d1 d2 dd l1 l2 b1 b2 fr
+  simp only [infoAt, UInt64.add_assoc, UInt64.reduceAdd, tokBalance, tokAllowance] at dd q1 ql qi qa l1 l2 b1 b2 qw
   have e121 : (b + 121).toNat = b.toNat + 121 := by lin
   have e129 : (b + 129).toNat = b.toNat + 129 := by lin
   have T1amt : t1.readU64 (b + 121) = amt := by
     rw [← T0amt]; exact rd_of (by omega) fun x a _ => F1 x (Or.inr (by omega))
   have T1dec : t1.mem (b + 129) = dec := by rw [F1 _ (Or.inr (by omega)), T0dec]
-  have RS : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → t1.readU64 a = s.readU64 a :=
-    fun a h1 h2 => rd_of h2 fun x _ _ => TS x (by omega)
   have BS : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 32 < 2 ^ 64 →
       bytesAt t1.mem a 32 = bytesAt s.mem a 32 := fun a h1 h2 => bytes_of h2 fun x _ _ => TS x (by omega)
   have e152 : (acct + 152).toNat = acct.toNat + 152 := by lin
+  have e209 : (acct + 209).toNat = acct.toNat + 209 := by lin
   have e124 : (mint + 124).toNat = mint.toNat + 124 := by lin
   have e88 : (acct + 88).toNat = acct.toNat + 88 := by lin
-  have e120 : (acct + 120).toNat = acct.toNat + 120 := by lin
   have em8 : (mint + 8).toNat = mint.toNat + 8 := by lin
-  have ea8 : (auth + 8).toNat = auth.toNat + 8 := by lin
   have em132 : (mint + 132).toNat = mint.toNat + 132 := by lin
-  rw [T1amt, RS _ (by omega) (by omega)] at l1 b1
-  rw [T1amt, RS _ (by omega) (by omega)] at l2 b2
-  rw [BS _ (by omega) (by omega), BS _ (by omega) (by omega)] at d1 d2
-  rw [T1dec, TS _ (by omega)] at dd
+  have em133 : (mint + 133).toNat = mint.toNat + 133 := by lin
+  rw [T1amt] at qa l1 l2 b1 b2 qw
+  rw [RS (acct + 152) (by omega) (by omega)] at l1 b1
+  rw [RS (mint + 124) (by omega) (by omega)] at l2 b2
+  rw [BS (acct + 88) (by omega) (by omega), BS (mint + 8) (by omega) (by omega)] at q1
+  rw [r80m] at ql
+  rw [TS (mint + 133) (by omega)] at qi
+  rw [T1dec, TS (mint + 132) (by omega)] at dd
+  obtain ⟨pU, pA, pD⟩ := burnPaths_congr TS ⟨c1, c2⟩ ⟨a1, a2⟩ amt
   obtain ⟨Q, -, hs'⟩ := invoke_ok I1
-  refine ⟨?_, ?_, d1, d2, dd, l1, l2, b1, b2, fun x hx o1 o2 => (fr x o1 o2).trans (TS x hx)⟩
+  refine ⟨?_, ?_, dd, q1, ql, qi, ?_, l1, l2, b1, b2, fun hu hdp => ?_, fun x hx hm => ?_⟩
   · rw [hs']; show t1.stackSp = _; rw [Sp1, ← hb]; apply UInt64.eq_of_toBitVec_eq; simp; bv_omega
   · rw [hs']; show t1.cpiHandler = _; rw [H1, T0h]
+  · rcases qa with q | q
+    · exact Or.inl (pU.mp q)
+    · exact Or.inr (pA.mp q)
+  · have := qw (fun q => hu (pU.mp q)) (pD.mpr hdp)
+    rw [RS (acct + 209) (by omega) (by omega)] at this
+    exact this
+  · have hx' : s.stackSp.toNat ≤ x.toNat := hx.resolve_left (by simp)
+    rw [fr x ?_]
+    · exact TS x hx'
+    · intro hb'
+      apply hm
+      simp only [BurnMay, infoAt, UInt64.add_assoc, UInt64.reduceAdd, tokBalance, tokDelegate,
+        tokAllowance] at hb'
+      exact hb'
 
 /-! ## A buyback's accounts and what it does -/
 
@@ -416,7 +423,8 @@ def walkBuyback (s : SvmState) (keeper : Ptr) : Buyback :=
   ⟨w 0, w 1, w 2, w 3, w 4, w 5, w 6, w 7, w 8, w 9, w 10, w 11, w 12⟩
 
 /-- Where the thirteen accounts lie: above the stack, in order, each at least 10,336 bytes after the one before
-(the LEAN mint, plus its data), below the end of memory; and the token accounts and the mint at most 10 MiB long.
+(the LEAN mint, plus its data), below the end of memory; and the token accounts and the two mints at most 10 MiB
+long.
 What the loader's serialization gives for distinct accounts (`buybackLayout_of`). -/
 structure BuybackLayout (s : SvmState) (b : Buyback) : Prop where
   above : s.stackSp.toNat ≤ b.keeper.toNat
@@ -438,24 +446,40 @@ structure BuybackLayout (s : SvmState) (b : Buyback) : Prop where
   lenSV : s.readU64 (b.solVault + 80) ≤ 10485760
   lenBU : s.readU64 (b.burn + 80) ≤ 10485760
   lenLM : s.readU64 (b.leanMint + 80) ≤ 10485760
+  lenW : (s.readU64 (b.wsolMint + 80)).toNat ≤ 10485760
 
-/-- A buyback, seen from `s` (before) and `s'` (after): the swap of `solIn` wSOL for `out` LEAN on the pool's
-reserves (`B` wSOL, `A` LEAN, fee `lp`) is lean-amm's, at least `minLean`; the buyback vault paid `solIn` to the
-pool's SOL vault (signed for Config's authority); the pool's LEAN vault paid `out` to the burn account (signed
-for the pool's authority), which then burnt it (signed for Config's authority), so the burn account ends as it
-began and the LEAN supply fell by `out`; the pool's reserves are the swap's and its volume rose by `solIn`;
-Config's running totals rose by `solIn`, `out` and 1 and the time of the last buyback is the clock's; nothing
-else above the stack changed. -/
+/-- A buyback, seen from `s` (before), `mid` (after the two transfers, before the burn) and `s'` (after): the swap
+of `solIn` wSOL for `out` LEAN on the pool's reserves (`B` wSOL, `A` LEAN, fee `lp`) is lean-amm's, at least
+`minLean`; the buyback vault paid `solIn` to the pool's SOL vault (signed for Config's authority) and the pool's
+LEAN vault paid `out` to the burn account (signed for the pool's authority), with what the token programs checked
+of those two calls; if a paying account is native, lamports moved with the balance; in `mid` the burn account held
+`out` more than it began with, and the burn took `out` from it there, the account being `Unowned` or Config's
+authority being allowed to move `out` from it (`AuthOk`: its delegate with the allowance, or else its owner); so
+the burn account ends as it began and the LEAN supply fell by `out`; the pool's reserves are the swap's and its
+volume rose by `solIn`; Config's running totals rose by `solIn`, `out` and 1 and the time of the last buyback is
+the clock's; nothing else above the stack changed but what the transfers and the burn may change. -/
 structure BuybackDone (s s' : SvmState) (b : Buyback) (A B solIn minLean : UInt64) (lp : UInt16)
-    (out nB nA : UInt64) : Prop where
+    (out nB nA : UInt64) (mid : SvmState) : Prop where
   step : SwapMath B A solIn minLean lp out nB nA
   solPaid : (s'.readU64 (b.bvault + 152)).toNat + solIn.toNat = (s.readU64 (b.bvault + 152)).toNat
   solGot : (s'.readU64 (b.solVault + 152)).toNat = (s.readU64 (b.solVault + 152)).toNat + solIn.toNat
   leanPaid : (s'.readU64 (b.leanVault + 152)).toNat + out.toNat = (s.readU64 (b.leanVault + 152)).toNat
+  /-- What SPL Token checked of the SOL payment: both vaults are of the wSOL mint (9 decimals), and Config's
+  authority may move `solIn` from the buyback vault. -/
+  solChecked : XferChecked s b.bvault b.wsolMint b.solVault b.gauth solIn wsolDecimals
+  /-- What Token-2022 checked of the LEAN payment: the LEAN vault and the burn account are of the LEAN mint, whose
+  decimals are the pool's record of them. -/
+  leanChecked : XferMint s b.leanVault b.leanMint b.burn (s.readU8 (b.pool + 88 + 9))
+  lamportsSol : NativeAcct s.mem (b.bvault + 88) →
+    (s'.readU64 (b.bvault + 72)).toNat + solIn.toNat = (s.readU64 (b.bvault + 72)).toNat ∧
+    (s'.readU64 (b.solVault + 72)).toNat = (s.readU64 (b.solVault + 72)).toNat + solIn.toNat
+  lamportsLean : NativeAcct s.mem (b.leanVault + 88) →
+    (s'.readU64 (b.leanVault + 72)).toNat + out.toNat = (s.readU64 (b.leanVault + 72)).toNat ∧
+    (s'.readU64 (b.burn + 72)).toNat = (s.readU64 (b.burn + 72)).toNat + out.toNat
+  midHeld : (mid.readU64 (b.burn + 152)).toNat = (s.readU64 (b.burn + 152)).toNat + out.toNat
+  burnAuth : Unowned mid.mem (b.burn + 88) ∨ AuthOk mid.mem (b.burn + 88) (b.gauth + 8) out
   burnNet : s'.readU64 (b.burn + 152) = s.readU64 (b.burn + 152)
   supply : (s'.readU64 (b.leanMint + 124)).toNat + out.toNat = (s.readU64 (b.leanMint + 124)).toNat
-  burnMint : bytesAt s.mem (b.burn + 88) 32 = bytesAt s.mem (b.leanMint + 8) 32
-  burnOwner : bytesAt s.mem (b.burn + 120) 32 = bytesAt s.mem (b.gauth + 8) 32
   resA : s'.readU64 (b.pool + 88 + 208) = nA
   resB : s'.readU64 (b.pool + 88 + 216) = nB
   volume : (s'.readU64 (b.pool + 88 + 360)).toNat = (s.readU64 (b.pool + 88 + 360)).toNat + solIn.toNat
@@ -463,8 +487,8 @@ structure BuybackDone (s s' : SvmState) (b : Buyback) (A B solIn minLean : UInt6
   leanBurnt : (s'.readU64 (b.cfg + 88 + 320)).toNat = (s.readU64 (b.cfg + 88 + 320)).toNat + out.toNat
   buybacks : (s'.readU64 (b.cfg + 88 + 328)).toNat = (s.readU64 (b.cfg + 88 + 328)).toNat + 1
   last : s'.readU64 (b.cfg + 88 + 304) = s.unixTimestamp
-  frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (b.bvault + 152) → Outside x (b.solVault + 152) →
-    Outside x (b.leanVault + 152) → Outside x (b.burn + 152) → Outside x (b.leanMint + 124) →
+  frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → ¬ MayAt s.mem b.bvault b.solVault x →
+    ¬ MayAt s.mem b.leanVault b.burn x → ¬ BurnAt b.burn b.leanMint x →
     Outside x (b.pool + 88 + 208) → Outside x (b.pool + 88 + 216) → Outside x (b.pool + 88 + 360) →
     Outside x (b.cfg + 88 + 312) → Outside x (b.cfg + 88 + 320) → Outside x (b.cfg + 88 + 328) →
     Outside x (b.cfg + 88 + 304) → s'.mem x = s.mem x
@@ -476,18 +500,23 @@ structure BuybackDone (s s' : SvmState) (b : Buyback) (A B solIn minLean : UInt6
     ¬ cs (bytesAt s.mem (b.pauth + 8) 32) →
     createProgramAddress [tagBytes tagAuth, bytesAt s.mem (b.pool + 8) 32, ⟨#[s.readU8 (b.pool + 88 + 8)]⟩] pid =
       some (bytesAt s.mem (b.pauth + 8) 32)
+  /-- Only memory and the stack pointer changed, and one line was logged: the event `6 solIn out now 0`, with
+  the clock's time. -/
+  ends : Ends s s' (event 6 solIn out s.unixTimestamp 0)
+  /-- The stack pointer went down, by at most 1416 bytes. -/
+  stack : s.stackSp.toNat ≤ s'.stackSp.toNat + 1416 ∧ s'.stackSp.toNat ≤ s.stackSp.toNat
 
 theorem Only.clock {s t : SvmState} (h : Only s t) : t.unixTimestamp = s.unixTimestamp := by
   obtain ⟨m, sp, rfl⟩ := h; rfl
 
 set_option maxHeartbeats 80000000 in
 theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s s' : SvmState} {u : Unit}
-    {P : Mem → UInt64 → UInt64 → Prop}
+    {P : ByteArray → Prop}
     (hsp : 2048 ≤ s.stackSp.toNat) (hL : BuybackLayout s b)
     (hkT : key s (b.tokenProg + 8) = tokenProgramKey) (hk22 : key s (b.tok22 + 8) = token2022Key)
-    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key)
-    (hB22 : BurnCheckedSpecFor P s.cpiHandler token2022Key) (hP : MintLocal P s b.leanMint)
+    (hT : TransferSpecAll s.cpiHandler tokenProgramKey)
+    (hT22 : TransferSpec P s.cpiHandler token2022Key)
+    (hB22 : TokenBurnCheckedSpec P s.cpiHandler token2022Key) (hP : MintLocal P s b.leanMint)
     (h : (swapStep B A solIn minLean lp >>= fun x => do
       let leanDec ← rawLoadU8 (b.pool + 88 + Launchpad.offDecA)
       let authBump ← rawLoadU8 (b.cfg + 88 + cAuthBump)
@@ -505,8 +534,9 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
       let now ← currentTime
       storeU64 (b.cfg + 88) cLastBuyback now
       log64 6 solIn x.fst now 0 : SolanaM Unit) s = .ok u s') :
-    ∃ out nB nA, BuybackDone s s' b A B solIn minLean lp out nB nA := by
-  obtain ⟨hab, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, htop, lbv, llv, lsv, lbu, llm⟩ := hL
+    ∃ out nB nA mid, BuybackDone s s' b A B solIn minLean lp out nB nA mid := by
+  have h0 := h
+  obtain ⟨hab, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, htop, lbv, llv, lsv, lbu, llm, lW⟩ := hL
   have P88 : (b.pool + 88).toNat = b.pool.toNat + 88 := by lin
   have C88 : (b.cfg + 88).toNat = b.cfg.toNat + 88 := by lin
   have Pw : ∀ c : UInt64, c.toNat ≤ 400 → (b.pool + 88 + c).toNat = b.pool.toNat + 88 + c.toNat :=
@@ -526,20 +556,9 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
   simp only [UInt64.reduceToNat] at W8 W9 W208 W216 W360 V10 V304 V312 V320 V328
   have V10' : (b.cfg + 88 + cAuthBump).toNat = b.cfg.toNat + 88 + 10 := V10
   have W8' : (b.pool + 88 + Launchpad.offBump).toNat = b.pool.toNat + 88 + 8 := W8
-  have BV152 : (b.bvault + 152).toNat = b.bvault.toNat + 152 := by lin
-  have SV152 : (b.solVault + 152).toNat = b.solVault.toNat + 152 := by lin
-  have LV152 : (b.leanVault + 152).toNat = b.leanVault.toNat + 152 := by lin
-  have BU152 : (b.burn + 152).toNat = b.burn.toNat + 152 := by lin
-  have LM124 : (b.leanMint + 124).toNat = b.leanMint.toNat + 124 := by lin
-  have BV80 : (b.bvault + 80).toNat = b.bvault.toNat + 80 := by lin
-  have SV80 : (b.solVault + 80).toNat = b.solVault.toNat + 80 := by lin
-  have LV80 : (b.leanVault + 80).toNat = b.leanVault.toNat + 80 := by lin
-  have BU80 : (b.burn + 80).toNat = b.burn.toNat + 80 := by lin
+  have W9' : (b.pool + 88 + Launchpad.offDecA).toNat = b.pool.toNat + 88 + 9 := W9
   have LM80 : (b.leanMint + 80).toNat = b.leanMint.toNat + 80 := by lin
   have LM88 : (b.leanMint + 88).toNat = b.leanMint.toNat + 88 := by lin
-  have LM8 : (b.leanMint + 8).toNat = b.leanMint.toNat + 8 := by lin
-  have BU88 : (b.burn + 88).toNat = b.burn.toNat + 88 := by lin
-  have BU120 : (b.burn + 120).toNat = b.burn.toNat + 120 := by lin
   have G8 : (b.gauth + 8).toNat = b.gauth.toNat + 8 := by lin
   have PA8 : (b.pauth + 8).toNat = b.pauth.toNat + 8 := by lin
   have P8 : (b.pool + 8).toNat = b.pool.toNat + 8 := by lin
@@ -547,6 +566,12 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
   have TP8 : (b.tokenProg + 8).toNat = b.tokenProg.toNat + 8 := by lin
   have T228 : (b.tok22 + 8).toNat = b.tok22.toNat + 8 := by lin
   have lmlen := (s.readU64 (b.leanMint + 80)).toNat_lt
+  have llmN : (s.readU64 (b.leanMint + 80)).toNat ≤ 10485760 := by
+    have := UInt64.le_iff_toNat_le.mp llm; simpa using this
+  have hs1 : b.bvault.toNat + 217 < 2 ^ 64 := by omega
+  have hd1 : b.solVault.toNat + 160 < 2 ^ 64 := by omega
+  have hs2 : b.leanVault.toNat + 217 < 2 ^ 64 := by omega
+  have hd2 : b.burn.toNat + 160 < 2 ^ 64 := by omega
   -- the swap
   obtain ⟨⟨out, nB, nA⟩, s4, h4, k4⟩ := bind_ok h
   have W1 : Hold _ := LaunchpadProofs.swapStep_ok _ _ _ _ _ _ _ _ _ _ (by omega) h4
@@ -554,6 +579,9 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
   have q4 := O4.2.1
   have hh4 : s4.cpiHandler = s.cpiHandler := O4.1.handler
   have ck4 : s4.unixTimestamp = s.unixTimestamp := O4.1.clock
+  have fr4 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → s4.mem x = s.mem x := O4.2.2
+  have abs0 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ b.tok22.toNat → AboveStack s.stackSp a :=
+    fun a h1 h2 => ⟨by omega, by omega⟩
   dsimp only at k4
   obtain ⟨_, _, h5, k5⟩ := bind_ok k4
   simp only [rawLoadU8_apply, SvmStep.ok.injEq] at h5; obtain ⟨rfl, rfl⟩ := h5
@@ -563,153 +591,172 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
   have ab4 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ b.tok22.toNat →
       AboveStack s4.stackSp a := fun a h1 h2 => ⟨by omega, by omega⟩
   -- the buyback vault's wSOL to the SOL vault, signed for Config's authority
-  obtain ⟨X1, D1⟩ := xfer_signed (by omega) (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega))
+  obtain ⟨X1, C1, D1⟩ := xfer_signed (P := fun _ => True) (by omega) (ab4 _ (by omega) (by omega))
     (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega))
-    (ab4 _ (by omega) (by omega)) (hh4 ▸ hT)
-    (by rw [key_of (by omega) (fun x h1 h2 => O4.2.2 x (by omega))]; exact hkT) (by lin)
-    ⟨by rw [O4.rd (by omega) (by omega)]; exact lbv, by rw [O4.rd (by omega) (by omega)]; exact lsv⟩ h7
+    (ab4 _ (by omega) (by omega)) (ab4 _ (by omega) (by omega)) (hh4 ▸ hT)
+    (by rw [key_of (by omega) (fun x h1 h2 => O4.2.2 x (by omega))]; exact hkT)
+    (fun e => by have := congrArg UInt64.toNat e; omega)
+    ⟨by have := (show (b.bvault + 80).toNat = b.bvault.toNat + 80 by lin); rw [O4.rd (by omega) (by omega)]; exact lbv, by have := (show (b.solVault + 80).toNat = b.solVault.toNat + 80 by lin); rw [O4.rd (by omega) (by omega)]; exact lsv⟩
+    (by have := (show (b.wsolMint + 80).toNat = b.wsolMint.toNat + 80 by lin); rw [O4.rd (by omega) (by omega)]; exact lW) trivial h7
   have q5 := X1.1
   have q6 := X1.2.1
   have hh1 : t1.cpiHandler = s.cpiHandler := X1.2.2.1.trans hh4
   have ck1 : t1.unixTimestamp = s.unixTimestamp := (kc_transferSigned _ _ _ _ _ _ _ _ _ _ _ _ _ h7).1.trans ck4
-  have ag1 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (b.bvault + 152) → Outside x (b.solVault + 152) →
-      t1.mem x = s.mem x := fun x hx o1 o2 => (X1.2.2.2.2.2 x (by omega) o1 o2).trans (O4.2.2 x hx)
+  have m1 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Clear x 1 b.bvault b.solVault → t1.mem x = s.mem x :=
+    fun x h0 hc => (X1.mem1 (by omega) hc hs1 hd1).trans (fr4 x h0)
+  have lenM1 : t1.readU64 (b.leanMint + 80) = s.readU64 (b.leanMint + 80) :=
+    rd_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))
+  have hP1 : MintLocal P t1 b.leanMint := hP.move lenM1 (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))
   obtain ⟨_, _, h8, k8⟩ := bind_ok k7
   simp only [rawLoadU8_apply, SvmStep.ok.injEq] at h8; obtain ⟨rfl, rfl⟩ := h8
   obtain ⟨_, t2, h9, k9⟩ := bind_ok k8
   have ab1 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ b.tok22.toNat →
       AboveStack t1.stackSp a := fun a h1 h2 => ⟨by omega, by omega⟩
-  have lm1 : ∀ x : UInt64, b.leanMint.toNat ≤ x.toNat → x.toNat < b.wsolMint.toNat → t1.mem x = s.mem x :=
-    fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
   -- the pool's LEAN vault to the burn account, signed for the pool's authority
-  obtain ⟨X2, D2⟩ := xfer_signedFor (P := P) (K := token2022Key) (by omega) (ab1 _ (by omega) (by omega))
+  obtain ⟨X2, C2, D2⟩ := xfer_signed (P := P) (K := token2022Key) (by omega) (ab1 _ (by omega) (by omega))
     (ab1 _ (by omega) (by omega)) (ab1 _ (by omega) (by omega)) (ab1 _ (by omega) (by omega))
     (ab1 _ (by omega) (by omega)) (ab1 _ (by omega) (by omega)) (hh1 ▸ hT22)
-    (by rw [key_of (by omega) (fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))]; exact hk22) (by lin)
-    ⟨by rw [rd_of (by omega) (fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))]; exact llv,
-     by rw [rd_of (by omega) (fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))]; exact lbu⟩
-    (fun m hm => by
-      rw [rd_of (by omega) (fun x h1 h2 => lm1 x (by omega) (by omega))]
-      exact hP m (fun x h1 h2 => by rw [hm x (by omega)]; exact lm1 x (by omega) (by omega))) h9
+    (by rw [key_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))]; exact hk22)
+    (fun e => by have := congrArg UInt64.toNat e; omega)
+    ⟨by have := (show (b.leanVault + 80).toNat = b.leanVault.toNat + 80 by lin); rw [rd_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))]; exact llv,
+     by have := (show (b.burn + 80).toNat = b.burn.toNat + 80 by lin); rw [rd_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))]; exact lbu⟩
+    (by rw [lenM1]; exact llmN) hP1 h9
   have q7 := X2.1
   have q8 := X2.2.1
   have hh2 : t2.cpiHandler = s.cpiHandler := X2.2.2.1.trans hh1
   have ck2 : t2.unixTimestamp = s.unixTimestamp := (kc_transferSigned _ _ _ _ _ _ _ _ _ _ _ _ _ h9).1.trans ck1
-  have ag2 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (b.bvault + 152) → Outside x (b.solVault + 152) →
-      Outside x (b.leanVault + 152) → Outside x (b.burn + 152) → t2.mem x = s.mem x :=
-    fun x hx o1 o2 o3 o4 => (X2.2.2.2.2.2 x (by omega) o3 o4).trans (ag1 x hx o1 o2)
-  have lm2 : ∀ x : UInt64, b.leanMint.toNat ≤ x.toNat → x.toNat < b.wsolMint.toNat → t2.mem x = s.mem x :=
-    fun x h1 h2 => ag2 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
+  have m2 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Clear x 1 b.bvault b.solVault →
+      Clear x 1 b.leanVault b.burn → t2.mem x = s.mem x :=
+    fun x h0 c1 c2 => (X2.mem1 (by omega) c2 hs2 hd2).trans (m1 x h0 c1)
+  have lenM2 : t2.readU64 (b.leanMint + 80) = s.readU64 (b.leanMint + 80) :=
+    rd_of (by omega) (fun x h1 h2 => m2 x (by omega) (by clr) (by clr))
+  have hP2 : MintLocal P t2 b.leanMint :=
+    hP.move lenM2 (by omega) (fun x h1 h2 => m2 x (by omega) (by clr) (by clr))
   obtain ⟨_, t3, h10, k10⟩ := bind_ok k9
   have ab2 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ b.tok22.toNat →
       AboveStack t2.stackSp a := fun a h1 h2 => ⟨by omega, by omega⟩
   -- the burn, signed for Config's authority
-  obtain ⟨Sp3, H3, d1, d2, -, le1, le2, bl3, sp3, fr3⟩ := burnSigned_ok (P := P) (K := token2022Key) (by omega)
+  obtain ⟨Sp3, H3, -, Bt⟩ := burnSigned_ok (P := P) (K := token2022Key) (by omega)
     (ab2 _ (by omega) (by omega)) (ab2 _ (by omega) (by omega)) (ab2 _ (by omega) (by omega))
     (ab2 _ (by omega) (by omega)) (hh2 ▸ hB22)
-    (by rw [key_of (by omega) (fun x h1 h2 => ag2 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))]; exact hk22) (by lin)
-    ⟨by rw [rd_of (by omega) (fun x h1 h2 => ag2 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))]; exact lbu,
-     by rw [rd_of (by omega) (fun x h1 h2 => lm2 x (by omega) (by omega))]; exact llm⟩
-    (fun m hm => by
-      rw [rd_of (by omega) (fun x h1 h2 => lm2 x (by omega) (by omega))]
-      exact hP m (fun x h1 h2 => by rw [hm x (by omega)]; exact lm2 x (by omega) (by omega))) h10
+    (by rw [key_of (by omega) (fun x h1 h2 => m2 x (by omega) (by clr) (by clr))]; exact hk22)
+    ⟨by have := (show (b.burn + 80).toNat = b.burn.toNat + 80 by lin); rw [rd_of (by omega) (fun x h1 h2 => m2 x (by omega) (by clr) (by clr))]; exact lbu,
+     by rw [lenM2]; exact llm⟩ hP2 h10
+  obtain ⟨-, -, -, bauth, -, ble2, bb1, bb2, -, bfr⟩ := Bt
   have ck3 : t3.unixTimestamp = s.unixTimestamp := (kc_burnSigned _ _ _ _ _ _ _ _ _ _ _ h10).1.trans ck2
   have hh3 : t3.cpiHandler = s.cpiHandler := H3.trans hh2
   have q3 : t3.stackSp.toNat + 464 = t2.stackSp.toNat := by
     rw [Sp3, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by simp; omega))]; simp; omega
-  have ag3 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Outside x (b.bvault + 152) → Outside x (b.solVault + 152) →
-      Outside x (b.leanVault + 152) → Outside x (b.burn + 152) → Outside x (b.leanMint + 124) →
-      t3.mem x = s.mem x :=
-    fun x hx o1 o2 o3 o4 o5 => (fr3 x (by omega) o4 o5).trans (ag2 x hx o1 o2 o3 o4)
+  have m3 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → Clear x 1 b.bvault b.solVault →
+      Clear x 1 b.leanVault b.burn → ¬ BurnAt b.burn b.leanMint x → t3.mem x = s.mem x :=
+    fun x h0 c1 c2 n => (bfr x (Or.inr (by omega)) n).trans (m2 x h0 c1 c2)
   -- the record updates
-  obtain ⟨T208, T216, T360, T312, T320, T328, T304, Th, Tf⟩ :=
+  obtain ⟨T208, T216, T360, T312, T320, T328, T304, Th, Tl, Tsp, Tf⟩ :=
     buybackTail_ok (c := b.cfg + 88) (d := b.pool + 88) (t := t3) (by omega) (by omega) (by omega) (by omega) k10
   have far : ∀ a : UInt64, b.cfg.toNat + 88 ≤ a.toNat → a.toNat + 8 ≤ b.cfg.toNat + 488 →
       t3.readU64 a = s.readU64 a := fun a h1 h2 => rd_of (by omega) (fun x h3 h4 =>
-        ag3 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-          (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
+        m3 x (by omega) (by clr) (by clr) (by unfold BurnAt LaunchpadProofs.In; lin))
   have farP : ∀ a : UInt64, b.pool.toNat + 88 ≤ a.toNat → a.toNat + 8 ≤ b.pool.toNat + 488 →
       t3.readU64 a = s.readU64 a := fun a h1 h2 => rd_of (by omega) (fun x h3 h4 =>
-        ag3 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-          (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
+        m3 x (by omega) (by clr) (by clr) (by unfold BurnAt LaunchpadProofs.In; lin))
   have tl : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
       (a.toNat + 8 ≤ b.pool.toNat + 88 ∨ b.pool.toNat + 488 ≤ a.toNat) →
       (a.toNat + 8 ≤ b.cfg.toNat + 88 ∨ b.cfg.toNat + 488 ≤ a.toNat) → s'.readU64 a = t3.readU64 a :=
     fun a h0 h1 h2 h3 => rd_of h1 (fun x hx1 hx2 => Tf x (by omega) (outside_of (by omega) (by omega))
       (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
       (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
-  have g31 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
-      (a.toNat + 8 ≤ b.leanVault.toNat + 152 ∨ b.leanVault.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ b.burn.toNat + 152 ∨ b.burn.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ b.leanMint.toNat + 124 ∨ b.leanMint.toNat + 132 ≤ a.toNat) → t3.readU64 a = t1.readU64 a :=
-    fun a h0 h1 h2 h3 h4 => rd_of h1 (fun x hx1 hx2 =>
-      (fr3 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))).trans
-        (X2.2.2.2.2.2 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))))
-  have g1 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
-      (a.toNat + 8 ≤ b.bvault.toNat + 152 ∨ b.bvault.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ b.solVault.toNat + 152 ∨ b.solVault.toNat + 160 ≤ a.toNat) → t1.readU64 a = s.readU64 a :=
-    fun a h0 h1 h2 h3 => rd_of h1 (fun x hx1 hx2 => ag1 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))
-  have g32 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
-      (a.toNat + 8 ≤ b.burn.toNat + 152 ∨ b.burn.toNat + 160 ≤ a.toNat) →
+  -- words through the burn, the second call, the first call, the swap
+  have f3 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
+      (a.toNat + 8 ≤ b.burn.toNat + 152 ∨ b.burn.toNat + 217 ≤ a.toNat) →
       (a.toNat + 8 ≤ b.leanMint.toNat + 124 ∨ b.leanMint.toNat + 132 ≤ a.toNat) → t3.readU64 a = t2.readU64 a :=
-    fun a h0 h1 h2 h3 => rd_of h1 (fun x hx1 hx2 => fr3 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)))
-  have g2 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 →
-      (a.toNat + 8 ≤ b.bvault.toNat + 152 ∨ b.bvault.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ b.solVault.toNat + 152 ∨ b.solVault.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ b.leanVault.toNat + 152 ∨ b.leanVault.toNat + 160 ≤ a.toNat) →
-      (a.toNat + 8 ≤ b.burn.toNat + 152 ∨ b.burn.toNat + 160 ≤ a.toNat) → t2.readU64 a = s.readU64 a :=
-    fun a h0 h1 h2 h3 h4 h5 => rd_of h1 (fun x hx1 hx2 => ag2 x (by omega) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
-  obtain ⟨-, -, -, x1s, x1d, -⟩ := X1
-  obtain ⟨-, -, -, x2s, x2d, -⟩ := X2
-  rw [g1 _ (by omega) (by omega) (by omega) (by omega)] at x2s x2d
-  rw [O4.rd (by omega) (by omega)] at x1s x1d
-  rw [g2 _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)] at le2 sp3
-  rw [x2d] at le1 bl3
-  have bsrc : bytesAt t2.mem (b.burn + 88) 32 = bytesAt s.mem (b.burn + 88) 32 := bytes_of (by omega)
-    (fun x h1 h2 => ag2 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
-  have bsrc' : bytesAt t2.mem (b.burn + 120) 32 = bytesAt s.mem (b.burn + 120) 32 := bytes_of (by omega)
-    (fun x h1 h2 => ag2 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
-  have bmint : bytesAt t2.mem (b.leanMint + 8) 32 = bytesAt s.mem (b.leanMint + 8) 32 :=
-    bytes_of (by omega) (fun x h1 h2 => lm2 x (by omega) (by omega))
-  have bg : bytesAt t2.mem (b.gauth + 8) 32 = bytesAt s.mem (b.gauth + 8) 32 := bytes_of (by omega)
-    (fun x h1 h2 => ag2 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))
-      (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
-  rw [bsrc, bmint] at d1
-  rw [bsrc', bg] at d2
-  refine ⟨out, nB, nA, {
-    step := W1, burnMint := d1, burnOwner := d2, resA := T208, resB := T216,
-    solPaid := ?_, solGot := ?_, leanPaid := ?_, burnNet := ?_, supply := ?_,
+    fun a h0 h1 h2 h3 => rd_of h1 (fun x hx1 hx2 =>
+      bfr x (Or.inr (by omega)) (by unfold BurnAt LaunchpadProofs.In; lin))
+  have f2 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → Clear a 8 b.leanVault b.burn →
+      t2.readU64 a = t1.readU64 a := fun a h0 ha hc => X2.rd (by omega) hc ha hs2 hd2
+  have f1 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → Clear a 8 b.bvault b.solVault →
+      t1.readU64 a = s4.readU64 a := fun a h0 ha hc => X1.rd (by omega) hc ha hs1 hd1
+  have f0 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → s4.readU64 a = s.readU64 a :=
+    fun a h0 h1 => O4.rd h0 h1
+  have w2 : ∀ a : UInt64, s.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → Clear a 8 b.bvault b.solVault →
+      Clear a 8 b.leanVault b.burn → t2.readU64 a = s.readU64 a := fun a h0 ha c1 c2 => by
+    rw [f2 a h0 ha c2, f1 a h0 ha c1, f0 a h0 ha]
+  -- what the calls' paths read, in `s4` and in `s`
+  obtain ⟨pAB, -, pNB⟩ := paths_congr fr4 (abs0 b.bvault (by omega) (by omega)) (abs0 b.gauth (by omega) (by omega))
+    solIn
+  obtain ⟨-, -, pNL⟩ := paths_congr fr4 (abs0 b.leanVault (by omega) (by omega))
+    (abs0 b.leanVault (by omega) (by omega)) 0
+  obtain ⟨N1, M1⟩ := X1.native (src' := b.leanVault) (by simp only [tokNative]; lin) (by simp only [tokNative]; clr)
+    (by simp only [tokNative]; lin) hs1 hd1
+  have dec4 : s4.readU8 (b.pool + 88 + Launchpad.offDecA) = s.readU8 (b.pool + 88 + 9) := O4.rd8 (by omega)
+  obtain ⟨CM1, CA1⟩ := C1
+  obtain ⟨CM2, -⟩ := C2
+  obtain ⟨-, -, -, x1s, x1d, x1n, -, x1f⟩ := X1
+  obtain ⟨-, -, -, x2s, x2d, x2n, -, x2f⟩ := X2
+  refine ⟨out, nB, nA, t2, {
+    step := W1, resA := T208, resB := T216, burnAuth := bauth,
+    solPaid := ?_, solGot := ?_, leanPaid := ?_, solChecked := ?_, leanChecked := ?_, lamportsSol := ?_,
+    lamportsLean := ?_, midHeld := ?_, burnNet := ?_, supply := ?_,
     volume := ?_, solSpent := ?_, leanBurnt := ?_, buybacks := ?_, last := ?_, frame := ?_,
-    gauthSigner := ?_, pauthSigner := ?_ }⟩
-  · rw [tl _ (by omega) (by omega) (by omega) (by omega), g31 _ (by omega) (by omega) (by omega) (by omega)
-      (by omega)]; exact x1s
-  · rw [tl _ (by omega) (by omega) (by omega) (by omega), g31 _ (by omega) (by omega) (by omega) (by omega)
-      (by omega)]; exact x1d
-  · rw [tl _ (by omega) (by omega) (by omega) (by omega), g32 _ (by omega) (by omega) (by omega) (by omega)]
+    gauthSigner := ?_, pauthSigner := ?_,
+    ends := Logs.ends' (by logs_one) h0 (ck3 ▸ Tl), stack := ⟨by omega, by omega⟩ }⟩
+  · have := (show (b.bvault + 152).toNat = b.bvault.toNat + 152 by lin)
+    rw [tl (b.bvault + 152) (by omega) (by omega) (by omega) (by omega), f3 (b.bvault + 152) (by omega) (by omega) (by omega) (by omega),
+      f2 (b.bvault + 152) (by omega) (by omega) (by clr), ← f0 (b.bvault + 152) (by omega) (by omega)]; exact x1s
+  · have := (show (b.solVault + 152).toNat = b.solVault.toNat + 152 by lin)
+    rw [tl (b.solVault + 152) (by omega) (by omega) (by omega) (by omega), f3 (b.solVault + 152) (by omega) (by omega) (by omega) (by omega),
+      f2 (b.solVault + 152) (by omega) (by omega) (by clr), x1d, f0 (b.solVault + 152) (by omega) (by omega)]
+  · have := (show (b.leanVault + 152).toNat = b.leanVault.toNat + 152 by lin)
+    rw [tl (b.leanVault + 152) (by omega) (by omega) (by omega) (by omega), f3 (b.leanVault + 152) (by omega) (by omega) (by omega) (by omega),
+      ← f0 (b.leanVault + 152) (by omega) (by omega), ← f1 (b.leanVault + 152) (by omega) (by omega) (by clr)]
     exact x2s
-  · rw [tl _ (by omega) (by omega) (by omega) (by omega)]
-    apply UInt64.toNat_inj.mp; rw [bl3]; omega
-  · rw [tl _ (by omega) (by omega) (by omega) (by omega), sp3]; omega
+  · refine ⟨CM1.back (fun x hx => fr4 x ?_) (by omega) (by omega) (by omega), pAB.mp CA1⟩
+    unfold LaunchpadProofs.In at hx; simp only [UInt64.toNat_add, UInt64.reduceToNat] at hx; omega
+  · rw [← dec4]
+    refine CM2.back (fun x hx => ?_) (by omega) (by omega) (by omega)
+    unfold LaunchpadProofs.In at hx; simp only [UInt64.toNat_add, UInt64.reduceToNat] at hx
+    exact m1 x (by omega) (by clr)
+  · intro hn
+    obtain ⟨a1, a2⟩ := x1n (pNB.mpr hn)
+    refine ⟨?_, ?_⟩
+    · have := (show (b.bvault + 72).toNat = b.bvault.toNat + 72 by lin)
+      rw [tl (b.bvault + 72) (by omega) (by omega) (by omega) (by omega), f3 (b.bvault + 72) (by omega) (by omega) (by omega) (by omega),
+        f2 (b.bvault + 72) (by omega) (by omega) (by clr), ← f0 (b.bvault + 72) (by omega) (by omega)]; exact a1
+    · have := (show (b.solVault + 72).toNat = b.solVault.toNat + 72 by lin)
+      rw [tl (b.solVault + 72) (by omega) (by omega) (by omega) (by omega), f3 (b.solVault + 72) (by omega) (by omega) (by omega) (by omega),
+        f2 (b.solVault + 72) (by omega) (by omega) (by clr), a2, f0 (b.solVault + 72) (by omega) (by omega)]
+  · intro hn
+    obtain ⟨a1, a2⟩ := x2n (N1.mpr (pNL.mpr hn))
+    refine ⟨?_, ?_⟩
+    · have := (show (b.leanVault + 72).toNat = b.leanVault.toNat + 72 by lin)
+      rw [tl (b.leanVault + 72) (by omega) (by omega) (by omega) (by omega), f3 (b.leanVault + 72) (by omega) (by omega) (by omega) (by omega),
+        ← f0 (b.leanVault + 72) (by omega) (by omega), ← f1 (b.leanVault + 72) (by omega) (by omega) (by clr)]
+      exact a1
+    · have := (show (b.burn + 72).toNat = b.burn.toNat + 72 by lin)
+      rw [tl (b.burn + 72) (by omega) (by omega) (by omega) (by omega), f3 (b.burn + 72) (by omega) (by omega) (by omega) (by omega), a2,
+        f1 (b.burn + 72) (by omega) (by omega) (by clr), f0 (b.burn + 72) (by omega) (by omega)]
+  · have := (show (b.burn + 152).toNat = b.burn.toNat + 152 by lin)
+    rw [x2d, f1 (b.burn + 152) (by omega) (by omega) (by clr), f0 (b.burn + 152) (by omega) (by omega)]
+  · have := (show (b.burn + 152).toNat = b.burn.toNat + 152 by lin)
+    rw [tl (b.burn + 152) (by omega) (by omega) (by omega) (by omega)]
+    apply UInt64.toNat_inj.mp
+    rw [bb1, x2d, f1 (b.burn + 152) (by omega) (by omega) (by clr), f0 (b.burn + 152) (by omega) (by omega)]
+    omega
+  · have := (show (b.leanMint + 124).toNat = b.leanMint.toNat + 124 by lin)
+    rw [tl (b.leanMint + 124) (by omega) (by omega) (by omega) (by omega)]
+    rw [w2 (b.leanMint + 124) (by omega) (by omega) (by clr) (by clr)] at bb2 ble2
+    omega
   · rw [T360, farP _ (by omega) (by omega)]
   · rw [T312, far _ (by omega) (by omega)]
   · rw [T320, far _ (by omega) (by omega)]
   · rw [T328, far _ (by omega) (by omega)]
   · rw [T304, ck3]
-  · intro x hx o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12
-    rw [Tf x (by omega) o6 o7 o8 o9 o10 o11 o12]; exact ag3 x hx o1 o2 o3 o4 o5
+  · intro x hx n1 n2 n3 o6 o7 o8 o9 o10 o11 o12
+    rw [Tf x (by omega) o6 o7 o8 o9 o10 o11 o12, bfr x (Or.inr (by omega)) n3]
+    have n1' : ¬ MayAt s4.mem b.bvault b.solVault x := by
+      rwa [mayAt_congr fr4 (abs0 b.bvault (by omega) (by omega)) x]
+    have n2' : ¬ MayAt t1.mem b.leanVault b.burn x := by
+      rw [M1 b.burn, mayAt_congr fr4 (abs0 b.leanVault (by omega) (by omega)) x]; exact n2
+    rw [x2f x (by omega) n2', x1f x (by omega) n1', fr4 x hx]
   · intro cs pid hA hn
     have bG : bytesAt s4.mem (b.gauth + 8) 32 = bytesAt s.mem (b.gauth + 8) 32 :=
       bytes_of (by omega) (fun x h1 h2 => O4.2.2 x (by omega))
@@ -718,13 +765,13 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
     have := D1 cs pid (hh4 ▸ hA) (by rw [bG]; exact hn)
     rwa [bG, bC, O4.rd8 (by omega)] at this
   · intro cs pid hA hn
-    have bA : bytesAt t1.mem (b.pauth + 8) 32 = bytesAt s.mem (b.pauth + 8) 32 := bytes_of (by omega)
-      (fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
-    have bP : bytesAt t1.mem (b.pool + 8) 32 = bytesAt s.mem (b.pool + 8) 32 := bytes_of (by omega)
-      (fun x h1 h2 => ag1 x (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega)))
+    have bA : bytesAt t1.mem (b.pauth + 8) 32 = bytesAt s.mem (b.pauth + 8) 32 :=
+      bytes_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))
+    have bP : bytesAt t1.mem (b.pool + 8) 32 = bytesAt s.mem (b.pool + 8) 32 :=
+      bytes_of (by omega) (fun x h1 h2 => m1 x (by omega) (by clr))
     have := D2 cs pid (hh1 ▸ hA) (by rw [bA]; exact hn)
     rwa [bA, bP, show t1.readU8 (b.pool + 88 + Launchpad.offBump) = s.readU8 (b.pool + 88 + 8) from
-      ag1 _ (by omega) (outside_of (by omega) (by omega)) (outside_of (by omega) (by omega))] at this
+      m1 (b.pool + 88 + 8) (by omega) (by clr)] at this
 
 /-- The SOL a buyback spends: the amount asked, at most what the buyback vault holds and at most Config's cap. -/
 def buyIn (maxIn held cap : UInt64) : UInt64 :=
@@ -764,21 +811,21 @@ the SOL spent `buyIn` (the amount asked, at most the buyback vault's balance and
 and the buyback is `BuybackDone`, on the pool's reserves and fee as they were. Token-2022 is assumed to behave
 as specified for the LEAN mint, with `P`. -/
 theorem buybackAndBurn_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
-    {P : Mem → UInt64 → UInt64 → Prop}
+    {P : ByteArray → Prop}
     (hsp : 2048 ≤ s.stackSp.toNat)
     (hL : (∀ a ∈ [(walkBuyback s a0).keeper, (walkBuyback s a0).cfg, (walkBuyback s a0).gauth, (walkBuyback s a0).bvault, (walkBuyback s a0).pool, (walkBuyback s a0).pauth, (walkBuyback s a0).leanVault, (walkBuyback s a0).solVault, (walkBuyback s a0).leanMint, (walkBuyback s a0).wsolMint, (walkBuyback s a0).burn, (walkBuyback s a0).tokenProg, (walkBuyback s a0).tok22], s.readU8 a = 0xFF) → BuybackLayout s (walkBuyback s a0))
-    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key)
-    (hB22 : BurnCheckedSpecFor P s.cpiHandler token2022Key) (hP : MintLocal P s (walkBuyback s a0).leanMint)
+    (hT : TransferSpecAll s.cpiHandler tokenProgramKey)
+    (hT22 : TransferSpec P s.cpiHandler token2022Key)
+    (hB22 : TokenBurnCheckedSpec P s.cpiHandler token2022Key) (hP : MintLocal P s (walkBuyback s a0).leanMint)
     (h : Launchpad.buybackAndBurn a0 progId ixPtr ixLen s = .ok u s') :
     17 ≤ ixLen ∧ BuybackOk s progId (walkBuyback s a0) ∧
     0 < buyIn (s.readU64 (ixPtr + 1)) (s.readU64 ((walkBuyback s a0).bvault + 88 + 64))
       (s.readU64 ((walkBuyback s a0).cfg + 88 + 296)) ∧
-    ∃ out nB nA, BuybackDone s s' (walkBuyback s a0)
+    ∃ out nB nA mid, BuybackDone s s' (walkBuyback s a0)
       (s.readU64 ((walkBuyback s a0).pool + 88 + 208)) (s.readU64 ((walkBuyback s a0).pool + 88 + 216))
       (buyIn (s.readU64 (ixPtr + 1)) (s.readU64 ((walkBuyback s a0).bvault + 88 + 64))
         (s.readU64 ((walkBuyback s a0).cfg + 88 + 296)))
-      (s.readU64 (ixPtr + 9)) (s.readU16 ((walkBuyback s a0).pool + 88 + 12)) out nB nA := by
+      (s.readU64 (ixPtr + 9)) (s.readU16 ((walkBuyback s a0).pool + 88 + 12)) out nB nA mid := by
   unfold Launchpad.buybackAndBurn tokenAmount nextDistinct AccountView.requireNonDup Launchpad.checkPool checkConfig
     checkTokenProg checkToken2022 requireInConfig requireRecorded checkWsolMint isWsol keyIs AccountView.isWritable
     AccountView.isSigner AccountView.ownerPtr AccountView.dataLen AccountView.dataPtr AccountView.keyPtr loadU64
@@ -850,23 +897,24 @@ theorem buybackLayout_nd {s : SvmState} (hP' : Spec.InputLaidOut s) (hsp : s.sta
     UInt64.le_iff_toNat_le.mpr (by have := len 6 (by omega) d6; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 7 (by omega) d7; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 10 (by omega) d10; simp only [UInt64.reduceToNat]; exact this),
-    UInt64.le_iff_toNat_le.mpr (by have := len 8 (by omega) d8; simp only [UInt64.reduceToNat]; exact this)⟩
+    UInt64.le_iff_toNat_le.mpr (by have := len 8 (by omega) d8; simp only [UInt64.reduceToNat]; exact this),
+    len 9 (by omega) d9⟩
 
 /-- The entrypoint: every successful run whose instruction is BuybackAndBurn (byte 14), on an input the runtime
 laid out, from the loader's stack, with SPL Token behaving as specified and Token-2022 as specified for the LEAN
 mint (account 8) with `P`. -/
-theorem entrypoint_buybackAndBurn {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
+theorem entrypoint_buybackAndBurn {s s' : SvmState} {u : Unit} {P : ByteArray → Prop}
     (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 14)
     (hP : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
-    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key)
-    (hB22 : BurnCheckedSpecFor P s.cpiHandler token2022Key) (hPm : MintLocal P s (acc s 8)) :
+    (hT : TransferSpecAll s.cpiHandler tokenProgramKey)
+    (hT22 : TransferSpec P s.cpiHandler token2022Key)
+    (hB22 : TokenBurnCheckedSpec P s.cpiHandler token2022Key) (hPm : MintLocal P s (acc s 8)) :
     nAcc s = 13 ∧ 17 ≤ s.readU64 (ixAt s) ∧ BuybackOk s (progIdOf s) (walkBuyback s 0x400000008) ∧
     0 < buyIn (s.readU64 (ixAt s + 8 + 1)) (s.readU64 (acc s 3 + 88 + 64)) (s.readU64 (acc s 1 + 88 + 296)) ∧
-    ∃ out nB nA, BuybackDone s s' (walkBuyback s 0x400000008)
+    ∃ out nB nA mid, BuybackDone s s' (walkBuyback s 0x400000008)
       (s.readU64 (acc s 4 + 88 + 208)) (s.readU64 (acc s 4 + 88 + 216))
       (buyIn (s.readU64 (ixAt s + 8 + 1)) (s.readU64 (acc s 3 + 88 + 64)) (s.readU64 (acc s 1 + 88 + 296)))
-      (s.readU64 (ixAt s + 8 + 9)) (s.readU16 (acc s 4 + 88 + 12)) out nB nA := by
+      (s.readU64 (ixAt s + 8 + 9)) (s.readU16 (acc s 4 + 88 + 12)) out nB nA mid := by
   have hP' := hP
   entry_intro h hop s hlen hn
   have hn' : (nAcc s).toNat = 13 := by unfold nAcc; rw [hn]; rfl

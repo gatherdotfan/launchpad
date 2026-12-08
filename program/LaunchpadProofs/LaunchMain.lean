@@ -1,4 +1,7 @@
 import LaunchpadProofs.Launch
+import LaunchpadProofs.MintWritable
+
+set_option launchpad.aomega true
 
 /-!
 # Layer 2: Launch, whole
@@ -42,8 +45,7 @@ def Launch.trade (l : Launch) : Trade :=
 
 /-- Where the fourteen accounts lie (in the state `s` before): above the stack, in order, each at least 10,336 bytes
 after the one before (the mint, plus its data), below the end of memory, and the instruction data at `ixPtr` after
-them; the vaults and the creator's token accounts
-at most 10 MiB long. What the loader's serialization gives for distinct accounts (`launchLayout_nd`). -/
+them; the vaults, the creator's token accounts and the wSOL mint at most 10 MiB long. What the loader's serialization gives for distinct accounts (`launchLayout_nd`). -/
 structure LaunchLayout (s : SvmState) (ixPtr : Ptr) (l : Launch) : Prop where
   above : s.stackSp.toNat ≤ l.creator.toNat
   s1 : l.creator.toNat + 10336 ≤ l.mint.toNat
@@ -66,13 +68,15 @@ structure LaunchLayout (s : SvmState) (ixPtr : Ptr) (l : Launch) : Prop where
   lenVB : s.readU64 (l.vaultB + 80) ≤ 10485760
   lenCA : s.readU64 (l.creatorA + 80) ≤ 10485760
   lenCB : s.readU64 (l.creatorB + 80) ≤ 10485760
+  lenW : (s.readU64 (l.wsolMint + 80)).toNat ≤ 10485760
 
 /-- What Launch checks, all in the state it began in: the instruction data at least 21 bytes, with the name (1 to
 32 bytes), symbol (1 to 10) and URI (at most 200) after them; the fourteen accounts no duplicates; the creator and
 the pool signed; the pool writable, this program's, a pool's size and not yet a pool; Config writable and this
 program's; the System program, SPL Token, Token-2022 and the wSOL mint what they must be; the authority not a signer;
 the mint as `LaunchMintOk` says; the two vaults the authority's empty accounts of the mint and of wSOL; the LP mint
-the authority's, empty. -/
+the authority's, empty. And, though Launch does not check it, the mint and token vault A writable: Token-2022's
+`MintTo` requires both. -/
 structure LaunchOk (s : SvmState) (progId ixPtr ixLen : Ptr) (l : Launch) : Prop where
   nonDup : ∀ a ∈ [l.creator, l.mint, l.pool, l.auth, l.vaultA, l.vaultB, l.lpMint, l.cfg, l.wsolMint, l.sysProg,
     l.tokenProg, l.tok22, l.creatorA, l.creatorB], s.readU8 a = 0xFF
@@ -97,6 +101,11 @@ structure LaunchOk (s : SvmState) (progId ixPtr ixLen : Ptr) (l : Launch) : Prop
   vaultA : VaultOk s l.vaultA l.mint l.tok22 l.auth
   vaultB : VaultOk s l.vaultB l.wsolMint l.tokenProg l.auth
   lpMint : LpMintOk s l.lpMint l.tokenProg l.auth
+  /-- The mint was writable. Launch does not check it: Token-2022's `MintTo` requires it (`MintToSpec`), so every
+  successful launch had it (`tokenMintToSigned_writable`). -/
+  mintWritable : s.readU8 (l.mint + 2) ≠ 0
+  /-- Token vault A was writable, for the same reason. -/
+  vaultAWritable : s.readU8 (l.vaultA + 2) ≠ 0
 
 /-- What a launch did before the creator's buy, from the state `s` before to `t`: the pool's record (`PoolRecord`,
 at the slot the launch ran in); the mint's supply, all in the token vault; the mint's minting authority revoked
@@ -129,11 +138,19 @@ theorem Bought.logs {s s1 : SvmState} {t : Trade} {g m e o n l f c b r : UInt64}
     (B : Bought s s1 t g m e o n l f c b r) : Bought s { s1 with logs := lg } t g m e o n l f c b r :=
   { phase0 := B.phase0, xOk := B.xOk, yOk := B.yOk, step := B.step, split := B.split, paidOk := B.paidOk,
     resBOk := B.resBOk, userPaid := B.userPaid, vaultGot := B.vaultGot, vaultPaid := B.vaultPaid,
-    userGot := B.userGot, resA := B.resA, resB := B.resB, creatorOwed := B.creatorOwed,
+    userGot := B.userGot, paidChecked := B.paidChecked, gotChecked := B.gotChecked, lamportsB := B.lamportsB,
+    lamportsA := B.lamportsA, resA := B.resA, resB := B.resB, creatorOwed := B.creatorOwed,
     buybackOwed := B.buybackOwed, treasuryOwed := B.treasuryOwed, fees := B.fees, volume := B.volume,
     phase := B.phase, frame := B.frame, signer := B.signer, stack := B.stack, handler := B.handler }
 
-/-- Launch's result, from the state `s` before to `s'` after (`launch_ok`). -/
+/-- Launch's result, from the state `s` before to `s'` after (`launch_ok`): the checks, the authority's address,
+the launch itself (`Launched`, to a state `t`); with no creator buy, nothing else changed in memory; with one, for
+any property `P` of a mint's bytes: if SPL Token meets its transfer contract, Token-2022 meets it for mints with `P`,
+and the mint as the launch left it (in `t`) has `P`, the buy is `Bought`, of at most the cap Config allows. The
+transfer contracts are asked of the creator buy alone, and the mint policy of the mint the launch made. Either way
+only memory and the stack pointer changed besides the logs (`Ends`), and the lines logged are the launch's event
+`1 slot bought 0 0` (with the slot the launch ran in), after the buy's own event `2 1 paid out fee` if there was
+one. -/
 def LaunchDone (s s' : SvmState) (l : Launch) (progId ixPtr ixLen : Ptr) : Prop :=
   21 ≤ ixLen ∧ LaunchOk s progId ixPtr ixLen l ∧
   (∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
@@ -141,10 +158,12 @@ def LaunchDone (s s' : SvmState) (l : Launch) (progId ixPtr ixLen : Ptr) : Prop 
     createProgramAddress [tagBytes tagAuth, bytesAt s.mem (l.pool + 8) 32, ⟨#[s.mem (ixPtr + 1)]⟩] pid =
       some (bytesAt s.mem (l.auth + 8) 32)) ∧
   ∃ t : SvmState, Launched s t l (s.mem (ixPtr + 1)) ∧
-    (s.readU64 (ixPtr + 2) = 0 → s'.mem = t.mem) ∧
-    (0 < s.readU64 (ixPtr + 2) → ∃ out net leg fee cr bb tr,
+    (s.readU64 (ixPtr + 2) = 0 → s'.mem = t.mem ∧ Ends s s' (event 1 s.slot 0 0 0)) ∧
+    (0 < s.readU64 (ixPtr + 2) → ∀ P : ByteArray → Prop, TransferSpecAll s.cpiHandler tokenProgramKey →
+      TransferSpec P s.cpiHandler token2022Key → MintLocal P t l.mint → ∃ out net leg fee cr bb tr,
       Bought t s' l.trade (s.readU64 (ixPtr + 2)) (s.readU64 (ixPtr + 10)) 0 out net leg fee cr bb tr ∧
-      out ≤ Launchpad.supply / 10000 * (s.readU16 (l.cfg + 88 + 280)).toUInt64)
+      out ≤ Launchpad.supply / 10000 * (s.readU16 (l.cfg + 88 + 280)).toUInt64 ∧
+      Ends s s' (event 2 1 (net + fee) out fee ++ event 1 s.slot out 0 0))
 
 /-- Away from what a launch writes before its count: the mint's account from its data length on, and the 10 KiB after
 its data; the pool's record; the token vault's balance. -/
@@ -161,9 +180,10 @@ set_option maxHeartbeats 200000000 in
 /-- Launch, whole: for the accounts the input walk gives, a successful launch checked `LaunchOk`; the authority is
 the address `["auth", pool, bump]` derives, unless it signed (Agave's rule); the launch is `Launched`; and then, if
 the instruction asked for a creator buy (more than 0 at byte 2), it is `Bought` (no surcharge, at least the amount at
-byte 10), of at most the cap Config allows; if not, nothing else changed. Token-2022 is assumed to behave as
-specified for the calls a launch makes, and for transfers of the launch's own mint. -/
-theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
+byte 10), of at most the cap Config allows, under the transfer contracts and the mint policy `LaunchDone` names; if
+not, nothing else changed. The System program and Token-2022 are assumed to behave as specified for the calls the
+launch itself makes. -/
+theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
     (hsp : 4096 ≤ s.stackSp.toNat)
     (hL : (∀ a ∈ [(walkLaunch s a0).creator, (walkLaunch s a0).mint, (walkLaunch s a0).pool, (walkLaunch s a0).auth,
       (walkLaunch s a0).vaultA, (walkLaunch s a0).vaultB, (walkLaunch s a0).lpMint, (walkLaunch s a0).cfg,
@@ -173,8 +193,6 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
     (hA0 : AllocateZeroSpec s.cpiHandler)
     (hMI : MetadataInitSpec s.cpiHandler token2022Key) (hMU : MetadataUpdateSpec s.cpiHandler token2022Key)
     (hMT : MintToSpec s.cpiHandler token2022Key) (hRv : RevokeSpec s.cpiHandler token2022Key)
-    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hP : ∀ m l, P m ((walkLaunch s a0).mint + 88) l)
     (h : launch a0 progId ixPtr ixLen s = .ok u s') : LaunchDone s s' (walkLaunch s a0) progId ixPtr ixLen := by
   unfold LaunchDone
   unfold launch nextDistinct AccountView.requireNonDup checkSystemProg checkTokenProg checkToken2022 checkConfig
@@ -202,15 +220,15 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
   generalize e13 : Spec.nextAcc s a12 = a13 at *
   have ew' : walkLaunch s a0 = ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩ := by rw [ew]; subst e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13; rfl
   clear ew
-  rw [ew'] at hL hP ⊢
+  rw [ew'] at hL ⊢
   obtain ⟨hlen, n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, sg0, sg2, wr2, po, pl, pm, cw, co, cl, cm, csys, cT, c22, cW,
     ⟨⟨⟨⟨nl0, nl1⟩, sl0⟩, sl1⟩, ul⟩, hix, ans, h⟩ := h
   have nd : ∀ a ∈ [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13], s.readU8 a = 0xFF := by
     intro a ha
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at ha
     rcases ha with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | exact n0 | exact n1 | exact n2 | exact n3 | exact n4 | exact n5 | exact n6 | exact n7 | exact n8 | exact n9 | exact n10 | exact n11 | exact n12 | exact n13
-  obtain ⟨hab, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, htop, ixa, ixt, lva, lvb, lca, lcb⟩ := hL nd
-  simp only at hab l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 l12 l13 htop ixa lva lvb lca lcb hP
+  obtain ⟨hab, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, htop, ixa, ixt, lva, lvb, lca, lcb, lw⟩ := hL nd
+  simp only at hab l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 l12 l13 htop ixa lva lvb lca lcb lw
   have ans' : s.mem (a3 + 1) = 0 := by simpa using ans
   have hsys : key s (a9 + 8) = (0, 0, 0, 0) := by
     simp only [UInt64.or_eq_zero_iff] at csys
@@ -234,6 +252,7 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
     fun a h1 h2 => ⟨h1, by omega⟩
   -- the authority's allocation, and the checks after it, read back in `s`
   obtain ⟨_, t1, hal, k⟩ := bind_ok h
+  have o1 : Only s t1 := Only.of_run hal
   obtain ⟨Asp, Ah, Afr, Apda⟩ := Kit.systemAllocateSigned_ok (by omega) (ab a9 (by omega) (by omega))
     (ab a3 (by omega) (by omega)) (ab (a2 + 8) (by lin) (by lin)) hA0 hsys hal
   have AG : AgreeAbove s t1 := fun x hx => Afr x (Or.inr hx)
@@ -271,6 +290,7 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
   have ul' := UInt64.le_iff_toNat_le.mp (of_decide_eq_true ul)
   simp only [UInt8.toNat_toUInt64, UInt64.reduceToNat] at nl1' sl1' ul'
   obtain ⟨_, t3, h3, k⟩ := bind_ok k
+  have o3 : Only s t3 := o1.trans (Only.of_run h3)
   obtain ⟨sp3, H3, len3, F3⟩ := metadataInit_ok (by omega) (ab1 a11 (by omega) (by omega))
     (ab1 a1 (by omega) (by omega)) (ab1 a3 (by omega) (by omega)) (by rw [Ah]; exact hMI)
     (by rw [AG.key' (by lin) (by lin)]; exact k22) (by simp only [UInt8.toNat_toUInt64]; omega) h3
@@ -288,6 +308,7 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
   have ab3 : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat ≤ a13.toNat → AboveStack t3.stackSp a :=
     fun a h1 h2 => ⟨by omega, by omega⟩
   obtain ⟨_, t4, h4, k⟩ := bind_ok k
+  have o4 : Only s t4 := o3.trans (Only.of_run h4)
   obtain ⟨sp4, H4, F4⟩ := metadataFreeze_ok (by omega) (ab3 a11 (by omega) (by omega))
     (ab3 a1 (by omega) (by omega)) (ab3 a3 (by omega) (by omega)) (by rw [H3, Ah]; exact hMU)
     (by rw [key_frame (p := a11 + 8) (by lin) fun x h1 h2 => by
@@ -328,6 +349,17 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
     rw [key_frame (p := a11 + 8) (by lin) fun x h1 h2 => G4' x (by omega) (Or.inl (by unfold LFar; omega))]
     exact k22
   obtain ⟨_, t5, h5, k⟩ := bind_ok k
+  have o5 : Only s t5 := o4.trans (Only.of_run h5)
+  have W5 := tokenMintToSigned_writable (K := token2022Key) (by omega)
+    (ab4 a11 (by omega) (by omega)) (ab4 a1 (by omega) (by omega)) (ab4 a4 (by omega) (by omega))
+    (ab4 a3 (by omega) (by omega)) (by rw [H4, H3, Ah]; exact hMT) k22_4 h5
+  have mw : s.readU8 (a1 + 2) ≠ 0 := by
+    have e : (a1 + 2).toNat = a1.toNat + 2 := by lin
+    show s.mem _ ≠ 0; rw [← G4' (a1 + 2) (by omega) (Or.inl (by unfold LFar; omega))]; exact W5.1
+  have vw : s.readU8 (a4 + 2) ≠ 0 := by
+    have e : (a4 + 2).toNat = a4.toNat + 2 := by lin
+    show s.mem _ ≠ 0; rw [← G4' (a4 + 2) (by omega) (Or.inl (by unfold LFar; omega))]; exact W5.2
+  clear W5
   obtain ⟨M, -, Msp, Mh⟩ := tokenMintToSigned_ok (K := token2022Key) (by omega)
     (ab4 a11 (by omega) (by omega)) (ab4 a1 (by omega) (by omega)) (ab4 a4 (by omega) (by omega))
     (ab4 a3 (by omega) (by omega)) (ab4 (a2 + 8) (by lin) (by lin)) (by rw [H4, H3, Ah]; exact hMT)
@@ -353,6 +385,7 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
     rw [key_frame (p := a11 + 8) (by lin) fun x h1 h2 => F5 x (by omega) (by omega) (by omega)]
     exact k22_4
   obtain ⟨_, t6, h6, k⟩ := bind_ok k
+  have o6 : Only s t6 := o5.trans (Only.of_run h6)
   obtain ⟨sp6, H6, -, -, R6⟩ := revokeMint_ok (K := token2022Key) (by omega) (ab5 a11 (by omega) (by omega))
     (ab5 a1 (by omega) (by omega)) (ab5 a3 (by omega) (by omega)) (by rw [Mh, H4, H3, Ah]; exact hRv) k22_5
     lenM5 h6
@@ -364,10 +397,12 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
       rw [R6 x (by omega), ite_eq_right_iff.mpr (fun hh => absurd hh (by unfold LFar LKept at hf; omega))]; exact G5 x hx hf
   -- the slot, the record, the count
   obtain ⟨slot, t7, h7, k⟩ := bind_ok k
+  have o7 : Only s t7 := o6.trans (Only.of_run h7)
   obtain ⟨rfl, SO7, q7⟩ := currentSlot_ok (by omega) h7
   have G7 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t7.mem x = s.mem x :=
     fun x hx hf => (SO7.2.2 x (by omega)).trans (G6 x hx hf)
   obtain ⟨_, t8, h8, k⟩ := bind_ok k
+  have o8 : Only s t8 := o7.trans (Only.of_run h8)
   have PW := writeLaunchPool_ok (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin)
     (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) h8
   have G8 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t8.mem x = s.mem x :=
@@ -375,7 +410,9 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
   obtain ⟨_, t9, h9, k⟩ := bind_ok k
   obtain ⟨w, hw, hwo, rfl⟩ := addAt_ok' h9
   simp only [cLaunches] at hw
+  have o9 := o8.trans (Only.writeU64 t8 (a7 + 88 + 352) (w + 1))
   generalize eT9 : t8.writeU64 (a7 + 88 + 352) (w + 1) = t9 at k
+  rw [eT9] at o9
   clear h9
   have e_cl : (a7 + 88 + 352).toNat = a7.toNat + 440 := by lin
   have F9 : ∀ x : UInt64, (x.toNat < a7.toNat + 440 ∨ a7.toNat + 448 ≤ x.toNat) → t9.mem x = t8.mem x :=
@@ -471,7 +508,7 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
             creatorSigned := sg0, poolSigned := sg2, poolWritable := wr2, poolOwner := po, poolLen := pl,
             poolFresh := pm, cfgWritable := cw, cfgOk := ⟨co, cl, cm⟩, sysProg := hsys, tokenProg := kT,
             tok22 := k22, wsolMint := kW, authNotSigner := ans', mintOk := MO', vaultA := VA', vaultB := VB',
-            lpMint := VL' }
+            lpMint := VL', mintWritable := mw, vaultAWritable := vw }
   -- the creator's buy, read as it was
   have eix2 : (ixPtr + 2).toNat = ixPtr.toNat + 2 := by lin
   have eix10 : (ixPtr + 10).toNat = ixPtr.toNat + 10 := by lin
@@ -495,7 +532,10 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
     simp only [log64, log64_run, SvmStep.ok.injEq] at kb2
     obtain ⟨-, hs'⟩ := kb2
     rw [← hs']
-  · intro h0
+    refine ⟨rfl, ?_⟩
+    rw [show t6.slot = s.slot from o6.slot]
+    exact Ends.of_only o9 (ends_log64 _ _ _ _ _ _)
+  · intro h0 P hT hT22 hPm
     simp only [show s.readU64 (ixPtr + 2) > 0 from h0, ↓reduceIte] at k
     obtain ⟨r, s1, hb1, kb1⟩ := bind_ok k
     obtain ⟨_, s2, hr, kb2⟩ := bind_ok kb1
@@ -508,31 +548,43 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit} {P 
       fun a h0 h1 f0 f7 hc => rd_of h1 fun x x1 x2 => G9 x (by omega) (Or.inl (by
         have e7 : (a + 7).toNat = a.toNat + 7 := by lin
         unfold LFar at f0 f7 ⊢; omega)) (by omega)
+    have e80 : (a1 + 80).toNat = a1.toNat + 80 := by lin
+    have len9 : t9.readU64 (a1 + 80) = t3.readU64 (a1 + 80) := by
+      rw [← m4]
+      exact rd_of (a := a1 + 80) (by lin) fun x h1 h2 =>
+        (F59 x (by omega) (by omega) (by omega) (by omega)).trans (F5 x (by omega) (by omega) (by omega))
+    have lenS := congrArg UInt64.toNat MO'.len
+    simp only [UInt64.reduceToNat] at lenS
     have hLT : LaunchTradeLayout t9 (Launch.trade ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩) := by
-      refine ⟨by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
+      refine ⟨?_, by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega, ?_,
         by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
         by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
         by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega, by simp only [Launch.trade]; omega,
-        by simp only [Launch.trade]; omega, ?_, ?_, ?_, ?_⟩ <;> simp only [Launch.trade]
+        ?_, ?_, ?_, ?_, ?_⟩ <;> simp only [Launch.trade]
+      · rw [len9]; omega
+      · rw [len9]; omega
       · have e : (a4 + 80).toNat = a4.toNat + 80 := by lin
-        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lva
+        rw [rdF (a4 + 80) (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lva
       · have e : (a5 + 80).toNat = a5.toNat + 80 := by lin
-        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lvb
+        rw [rdF (a5 + 80) (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lvb
       · have e : (a12 + 80).toNat = a12.toNat + 80 := by lin
-        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lca
+        rw [rdF (a12 + 80) (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lca
       · have e : (a13 + 80).toNat = a13.toNat + 80 := by lin
-        rw [rdF _ (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lcb
+        rw [rdF (a13 + 80) (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lcb
+      · have e : (a8 + 80).toNat = a8.toNat + 80 := by lin
+        rw [rdF (a8 + 80) (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)]; exact lw
     have kk : ∀ a : Ptr, s.stackSp.toNat ≤ a.toNat → a.toNat + 2 ^ 20 < 2 ^ 64 → a4.toNat + 160 ≤ a.toNat →
         a.toNat + 40 ≤ a7.toNat + 440 ∨ a7.toNat + 448 ≤ a.toNat → key t9 (a + 8) = key s (a + 8) :=
       fun a h0 h1 h2 h3 => by
         have e : (a + 8).toNat = a.toNat + 8 := by lin
         exact key_frame (by omega) fun x x1 x2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
-    obtain ⟨net, leg, fee, cr, bb, tr, B⟩ := curveBuyL_ok (s0 := t9) (StackOnly.refl t9) (by omega) (by omega) hLT
+    obtain ⟨net, leg, fee, cr, bb, tr, B, hl⟩ := curveBuyL_ok (s0 := t9) (StackOnly.refl t9) (by omega) (by omega) hLT
       (by simp only [Launch.trade]; rw [kk a10 (by omega) (by omega) (by omega) (by omega)]; exact kT)
       (by simp only [Launch.trade]; rw [kk a11 (by omega) (by omega) (by omega) (by omega)]; exact k22)
-      (by rw [hd9]; exact hT) (by rw [hd9]; exact hT22) hP hb1
-    rw [← hs']
-    exact ⟨r, net, leg, fee, cr, bb, tr, B.logs, of_decide_eq_true hc⟩
+      (by rw [hd9]; exact hT) (by rw [hd9]; exact hT22) hPm hb1
+    have E1 : Ends t9 s1 (event 2 1 (net + fee) r fee) := Logs.ends' (logs_curveBuy _ _ _ _) hb1 hl
+    rw [← hs', show t6.slot = s.slot from o6.slot]
+    exact ⟨r, net, leg, fee, cr, bb, tr, B.logs, of_decide_eq_true hc, (Ends.of_only o9 E1).then_log 1 s.slot r 0 0⟩
 
 /-- `LaunchLayout` of the walk from the input's first account, the instruction data after the fourteenth, from the
 fourteen being no duplicates alone. -/
@@ -567,25 +619,23 @@ theorem launchLayout_nd {s : SvmState} (hP' : Spec.InputLaidOut s) (hsp : s.stac
     UInt64.le_iff_toNat_le.mpr (by have := len 4 (by omega) d4; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 5 (by omega) d5; simp only [UInt64.reduceToNat]; exact this),
     UInt64.le_iff_toNat_le.mpr (by have := len 12 (by omega) d12; simp only [UInt64.reduceToNat]; exact this),
-    UInt64.le_iff_toNat_le.mpr (by have := len 13 (by omega) d13; simp only [UInt64.reduceToNat]; exact this)⟩
+    UInt64.le_iff_toNat_le.mpr (by have := len 13 (by omega) d13; simp only [UInt64.reduceToNat]; exact this),
+    len 8 (by omega) d8⟩
 
 /-- The entrypoint: every successful run whose instruction is Launch (byte 4), on an input the runtime laid out,
-from the loader's stack, with the System program allocating as specified, SPL Token as specified, and Token-2022 as
-specified for the calls a launch makes and for transfers of mints with a property `P` that the launch's mint
-(account 1, its data at `acc s 1 + 88`) has whatever its contents. The accounts are the walk's first fourteen
-(`walkLaunch s 0x400000008`); the instruction data at `ixAt s + 8`. -/
-theorem entrypoint_launch {s s' : SvmState} {u : Unit} {P : Mem → UInt64 → UInt64 → Prop}
+from the loader's stack, with the System program allocating as specified and Token-2022 as specified for the calls
+the launch itself makes; the creator buy's transfer contracts and the mint policy are premises inside `LaunchDone`.
+The accounts are the walk's first fourteen (`walkLaunch s 0x400000008`); the instruction data at `ixAt s + 8`. -/
+theorem entrypoint_launch {s s' : SvmState} {u : Unit}
     (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 4)
     (hP : Spec.InputLaidOut s) (hsp : s.stackSp = 0x200001000)
     (hA0 : AllocateZeroSpec s.cpiHandler)
     (hMI : MetadataInitSpec s.cpiHandler token2022Key) (hMU : MetadataUpdateSpec s.cpiHandler token2022Key)
-    (hMT : MintToSpec s.cpiHandler token2022Key) (hRv : RevokeSpec s.cpiHandler token2022Key)
-    (hT : TransferCheckedSpec s.cpiHandler tokenProgramKey)
-    (hT22 : TransferCheckedSpecFor P s.cpiHandler token2022Key) (hPm : ∀ m l, P m (acc s 1 + 88) l) :
+    (hMT : MintToSpec s.cpiHandler token2022Key) (hRv : RevokeSpec s.cpiHandler token2022Key) :
     nAcc s = 14 ∧ LaunchDone s s' (walkLaunch s 0x400000008) (progIdOf s) (ixAt s + 8) (s.readU64 (ixAt s)) := by
   have hP' := hP
   entry_intro h hop s hlen hn
   have hn' : (nAcc s).toNat = 14 := by unfold nAcc; rw [hn]; rfl
-  exact ⟨hn, launch_ok (by rw [hsp]; decide) (launchLayout_nd hP' hsp hn') hA0 hMI hMU hMT hRv hT hT22 hPm h⟩
+  exact ⟨hn, launch_ok (by rw [hsp]; decide) (launchLayout_nd hP' hsp hn') hA0 hMI hMU hMT hRv h⟩
 
 end LaunchpadProofs

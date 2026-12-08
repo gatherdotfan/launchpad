@@ -1,4 +1,5 @@
 import Kit
+import LaunchpadProofs.Omega
 import Spec.Lemmas
 import Launchpad.Program
 
