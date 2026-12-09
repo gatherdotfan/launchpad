@@ -212,6 +212,7 @@ async function run(button, steps, after) {
 
 // ------------------------------------------------------------------ state
 
+let launching = false;    // one launch at a time: a second click while the metadata uploads would launch a second coin
 let pools = [];           // from the backend, as the SDK's pools (plus the backend's fields)
 let config = null;        // Config, from the chain
 let stats = null;
@@ -349,11 +350,21 @@ function renderLaunch() {
   $("lChecks").innerHTML = checks.map(([c, t]) => `<div class="${c}">${esc(t)}</div>`).join("");
   const missing = launchProblems();
   const go = $("lGo");
+  if (launching) return; // the button stays as the launch set it
   go.disabled = !!user && (missing.length > 0 || checks.some(([c]) => c === "bad"));
   go.textContent = !user ? "Connect a wallet" : missing.length ? `${missing[0]}, please` : dev > 0n ? `Launch and buy ${sol(dev)} SOL` : "Launch";
 }
 $("lGo").onclick = async () => {
   if (!user) return askWallet();
+  if (launching) return;
+  launching = true;
+  $("lGo").disabled = true;
+  $("lGo").textContent = "Uploading the image and details…";
+  try { await launchNow(); }
+  catch (e) { toast("The launch didn't go through", said(e), "bad"); }
+  finally { launching = false; if (view === "launch") renderLaunch(); }
+};
+async function launchNow() {
   const dev = $("lDev").value.trim() ? parseUnits($("lDev").value, 9) : 0n;
   const q = dev > 0n ? lp.devBuyQuote(config, dev) : null;
   const steps = $("lSteps").children;
@@ -378,7 +389,7 @@ $("lGo").onclick = async () => {
     image = null; $("dropImg").outerHTML = `<span class="ph" id="dropImg">+</span>`;
     location.hash = `#/t/${made.pool.toBase58()}`;
   } else mark(-1);
-};
+}
 
 // ------------------------------------------------------------------ a coin
 

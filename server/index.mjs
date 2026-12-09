@@ -146,6 +146,7 @@ const POLL = LOCAL ? 2000 : 8000;
 let pools = new Map(); // address → parsed pool
 let config = null;
 const tokenMeta = new Map(); // mint → { name, symbol, uri, image, description, links } (a launch's metadata never changes)
+const metaRetry = new Map(); // mint → when to fetch its URI's JSON again, after a failure
 let poolsAt = 0;
 
 /** The JSON a launch's URI points at, when it is ours (DATA_DIR) or on IPFS: never an arbitrary address, so
@@ -156,7 +157,7 @@ async function uriJson(uri) {
   const ipfs = /^(?:ipfs:\/\/|https:\/\/(?:gateway\.pinata\.cloud|ipfs\.io)\/ipfs\/)([A-Za-z0-9]{46,64})$/.exec(uri);
   if (!ipfs) return null;
   const r = await fetch(`https://gateway.pinata.cloud/ipfs/${ipfs[1]}`, { signal: AbortSignal.timeout(8000) });
-  if (!r.ok) return null;
+  if (!r.ok) throw new Error(`the IPFS gateway answered ${r.status}`); // busy or down: try again later
   const t = await r.text();
   return t.length < 20000 ? JSON.parse(t) : null;
 }
@@ -171,19 +172,21 @@ const safeImage = (v) => (typeof v === "string" && /^(https:\/\/[^\s"<>]{1,300}|
 
 async function metaOf(mint) {
   const k = mint.toBase58();
-  if (tokenMeta.has(k)) return tokenMeta.get(k);
+  if (tokenMeta.has(k) && !(metaRetry.get(k) <= Date.now())) return tokenMeta.get(k);
   const acc = await connection.getAccountInfo(mint);
   const m = acc && lp.mintMetadata(acc.data);
   const out = { name: m?.name || "", symbol: m?.symbol || "", uri: m?.uri || "", image: "", description: "", links: {} };
   if (k === local.leanMint) Object.assign(out, { name: out.name || "LEAN (local stand-in)", symbol: out.symbol || "LEAN" });
+  let failed = false; // the URI's JSON could not be fetched: keep what the mint says, and try again in a minute
   if (m?.uri) {
     try {
       const j = await uriJson(m.uri);
       if (j) Object.assign(out, { image: ownImage(j.image) || safeImage(j.image), description: String(j.description || "").slice(0, 500),
         links: { website: safeLink(j.website || j.external_url), twitter: safeLink(j.twitter), telegram: safeLink(j.telegram) } });
-    } catch {}
+    } catch { failed = true; }
   }
   if (m || k === local.leanMint) tokenMeta.set(k, out);
+  if (failed) metaRetry.set(k, Date.now() + 60000); else metaRetry.delete(k);
   return out;
 }
 
