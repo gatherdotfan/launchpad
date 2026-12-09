@@ -161,6 +161,38 @@ theorem addAt_ok {d off v : UInt64} {s s' : SvmState} {u : Unit} (h : addAt d of
   simp only [rawStoreU64, SvmStep.ok.injEq] at h4
   exact ⟨hlt, h4.2.symm⟩
 
+/-- A statistic's update: `w + v`, or `2^64 - 1` where that would wrap. -/
+def satAdd (w v : UInt64) : UInt64 := if w + v < w then 0xFFFFFFFFFFFFFFFF else w + v
+
+/-- `satAdd` is the sum, capped at `2^64 - 1`. -/
+theorem satAdd_toNat (w v : UInt64) : (satAdd w v).toNat = min (w.toNat + v.toNat) (2 ^ 64 - 1) := by
+  have hw := w.toNat_lt_size; have hv := v.toNat_lt_size
+  simp only [UInt64.size] at hw hv
+  unfold satAdd
+  split <;> rename_i hlt
+  · rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_add] at hlt
+    simp only [UInt64.toNat_ofNat]
+    omega
+  · rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_add] at hlt
+    rw [UInt64.toNat_add]
+    omega
+
+/-- `addStat d off v` never fails: the word at `d + off` becomes `satAdd` of it and `v`. -/
+theorem addStat_run (d off v : UInt64) (s : SvmState) :
+    addStat d off v s = .ok () (s.writeU64 (d + off) (satAdd (s.readU64 (d + off)) v)) := by
+  unfold addStat loadU64 storeU64 satAdd
+  simp only [bind_apply, rawLoadU64_apply]
+  rfl
+
+@[simp] theorem addStat_bind {β : Type} (d off v : UInt64) (f : Unit → SolanaM β) (s : SvmState) :
+    (addStat d off v >>= f) s = f () (s.writeU64 (d + off) (satAdd (s.readU64 (d + off)) v)) := by
+  rw [bind_apply, addStat_run]
+
+/-- `addStat_run`, as `addAt_ok'` is stated: the word read, named. -/
+theorem addStat_ok' {d off v : UInt64} {s s' : SvmState} {u : Unit} (h : addStat d off v s = .ok u s') :
+    ∃ w, s.readU64 (d + off) = w ∧ True ∧ s' = s.writeU64 (d + off) (satAdd w v) := by
+  rw [addStat_run] at h; simp only [SvmStep.ok.injEq] at h; exact ⟨_, rfl, trivial, h.2.symm⟩
+
 end LaunchpadProofs
 
 namespace LaunchpadProofs

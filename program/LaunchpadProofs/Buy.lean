@@ -51,7 +51,7 @@ theorem buyTail_ok {d A B o n p f c b tr r : UInt64} {t s' : SvmState}
       let v ← checkedAdd64 B n
       storeU64 d 216 v
       addLedgers d f c b tr
-      addAt d offVolume p
+      addStat d offVolume p
       if o = A then do
         storeU8 d 257 phaseComplete
         log64 2 1 p o f
@@ -64,8 +64,8 @@ theorem buyTail_ok {d A B o n p f c b tr r : UInt64} {t s' : SvmState}
     (s'.readU64 (d + 336)).toNat = (t.readU64 (d + 336)).toNat + c.toNat ∧
     (s'.readU64 (d + 344)).toNat = (t.readU64 (d + 344)).toNat + b.toNat ∧
     (s'.readU64 (d + 352)).toNat = (t.readU64 (d + 352)).toNat + tr.toNat ∧
-    (s'.readU64 (d + 368)).toNat = (t.readU64 (d + 368)).toNat + f.toNat ∧
-    (s'.readU64 (d + 360)).toNat = (t.readU64 (d + 360)).toNat + p.toNat ∧
+    s'.readU64 (d + 368) = satAdd (t.readU64 (d + 368)) f ∧
+    s'.readU64 (d + 360) = satAdd (t.readU64 (d + 360)) p ∧
     s'.mem (d + 257) = (if o = A then phaseComplete else t.mem (d + 257)) ∧
     s'.stackSp = t.stackSp ∧ s'.cpiHandler = t.cpiHandler ∧
     ∀ x, Outside x (d + 208) → Outside x (d + 216) → Outside x (d + 336) → Outside x (d + 344) →
@@ -78,8 +78,8 @@ theorem buyTail_ok {d A B o n p f c b tr r : UInt64} {t s' : SvmState}
   obtain ⟨_, t5, h5, h4⟩ := bind_ok h4; obtain ⟨w5, hw5, o5, rfl⟩ := addAt_ok' h5
   obtain ⟨_, t6, h6, h4⟩ := bind_ok h4; obtain ⟨w6, hw6, o6, rfl⟩ := addAt_ok' h6
   obtain ⟨_, t7, h7, h4⟩ := bind_ok h4; obtain ⟨w7, hw7, o7, rfl⟩ := addAt_ok' h7
-  obtain ⟨w8, hw8, o8, rfl⟩ := addAt_ok' h4
-  obtain ⟨_, t9, h9, h⟩ := bind_ok h; obtain ⟨w9, hw9, o9, rfl⟩ := addAt_ok' h9
+  obtain ⟨w8, hw8, o8, rfl⟩ := addStat_ok' h4
+  obtain ⟨_, t9, h9, h⟩ := bind_ok h; obtain ⟨w9, hw9, o9, rfl⟩ := addStat_ok' h9
   unfold log64 at h
   simp only [Launchpad.offResA, Launchpad.offResB, offCreatorOwed, offBuybackOwed, offTreasuryOwed, offFees,
     offVolume, offPhase, phaseComplete] at *
@@ -127,10 +127,8 @@ theorem buyTail_ok {d A B o n p f c b tr r : UInt64} {t s' : SvmState}
       rw [UInt64.toNat_add]; omega
     · rw [rd_apart8 (a := q7) (b := q5) (by omega) (by omega)]
       simp (disch := omega) only [rd_same, rd_apart]
-      rw [UInt64.toNat_add]; omega
     · rw [rd_apart8 (a := q7) (b := q6) (by omega) (by omega)]
       simp (disch := omega) only [rd_same, rd_apart]
-      rw [UInt64.toNat_add]; omega
     · rw [mem_writeU8_self]; rfl
     · trivial
     · trivial
@@ -156,9 +154,7 @@ theorem buyTail_ok {d A B o n p f c b tr r : UInt64} {t s' : SvmState}
     · simp (disch := omega) only [rd_same, rd_apart]
       rw [UInt64.toNat_add]; omega
     · simp (disch := omega) only [rd_same, rd_apart]
-      rw [UInt64.toNat_add]; omega
     · simp (disch := omega) only [rd_same, rd_apart]
-      rw [UInt64.toNat_add]; omega
     · simp only [ho, ↓reduceIte]
       simp (disch := first | exact outside_of (by omega) (by omega) | omega) only [mem_apart]
     · trivial
@@ -286,8 +282,8 @@ structure Bought (s s' : SvmState) (t : Trade) (gross minOut extra out net leg f
   creatorOwed : (s'.readU64 (t.pool + 88 + 336)).toNat = (s.readU64 (t.pool + 88 + 336)).toNat + cr.toNat
   buybackOwed : (s'.readU64 (t.pool + 88 + 344)).toNat = (s.readU64 (t.pool + 88 + 344)).toNat + bb.toNat
   treasuryOwed : (s'.readU64 (t.pool + 88 + 352)).toNat = (s.readU64 (t.pool + 88 + 352)).toNat + tr.toNat
-  fees : (s'.readU64 (t.pool + 88 + 368)).toNat = (s.readU64 (t.pool + 88 + 368)).toNat + fee.toNat
-  volume : (s'.readU64 (t.pool + 88 + 360)).toNat = (s.readU64 (t.pool + 88 + 360)).toNat + (net + fee).toNat
+  fees : s'.readU64 (t.pool + 88 + 368) = satAdd (s.readU64 (t.pool + 88 + 368)) fee
+  volume : s'.readU64 (t.pool + 88 + 360) = satAdd (s.readU64 (t.pool + 88 + 360)) (net + fee)
   phase : s'.readU8 (t.pool + 88 + 257) =
     if out = s.readU64 (t.pool + 88 + 208) then phaseComplete else phaseCurve
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → ¬ MayAt s.mem t.userB t.vaultB x →

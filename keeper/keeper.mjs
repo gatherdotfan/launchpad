@@ -57,6 +57,11 @@ async function round() {
 
   if (Date.now() - lastBuyback < BUYBACK_EVERY) return;
   if (config.leanPool.equals(PublicKey.default)) { log("no LEAN pool in Config yet: no buyback"); return; }
+  // Config's least time between buybacks (the program refuses one sooner), on the cluster's clock
+  if (config.lastBuyback > 0n) {
+    const now = BigInt((await connection.getBlockTime(await connection.getSlot())) ?? 0);
+    if (now < config.lastBuyback + config.buybackInterval) return;
+  }
   const vault = (await connection.getTokenAccountBalance(config.buybackVault)).value;
   const held = BigInt(vault.amount);
   if (held === 0n) return;

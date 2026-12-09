@@ -164,27 +164,33 @@ theorem kc_transferSigned (tp src mint dst pda amt : UInt64) (dec : UInt8) (tag 
 theorem clock_writeU64 (s : SvmState) (a v : UInt64) : (s.writeU64 a v).unixTimestamp = s.unixTimestamp := rfl
 
 set_option maxHeartbeats 8000000 in
-/-- The tail of a buyback: the pool's two reserves and volume, Config's three running totals and the time of the
-last buyback (the clock's), the event; nothing else above the stack. Config's data at `c`, the pool's at `d`. -/
+/-- The tail of a buyback: the pool's two reserves and volume, Config's three running totals (statistics, each
+stopping at `2^64 - 1`) and the time of the last buyback (the clock's), which was none or at least Config's
+interval ago; the event; nothing else above the stack. Config's data at `c`, the pool's at `d`. -/
 theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
     (hsp : 48 ≤ t.stackSp.toNat) (hc : t.stackSp.toNat ≤ c.toNat) (hcd : c.toNat + 400 ≤ d.toNat)
     (hd : d.toNat + 400 < 2 ^ 64)
     (h : (do
       storeU64 d Launchpad.offResA nA
       storeU64 d Launchpad.offResB nB
-      addAt d offVolume v
-      addAt c cSolSpent v
-      addAt c cLeanBurnt l
-      addAt c cBuybacks 1
+      addStat d offVolume v
+      addStat c cSolSpent v
+      addStat c cLeanBurnt l
+      addStat c cBuybacks 1
       let now ← currentTime
+      let last ← rawLoadU64 (c + cLastBuyback)
+      let iv ← rawLoadU64 (c + cBuybackInterval)
+      SolanaM.require (last == 0 || (now >= last && now - last >= iv)) (Err.custom 17)
       storeU64 c cLastBuyback now
       log64 6 v l now 0 : SolanaM Unit) t = .ok u s') :
     s'.readU64 (d + 208) = nA ∧ s'.readU64 (d + 216) = nB ∧
-    (s'.readU64 (d + 360)).toNat = (t.readU64 (d + 360)).toNat + v.toNat ∧
-    (s'.readU64 (c + 312)).toNat = (t.readU64 (c + 312)).toNat + v.toNat ∧
-    (s'.readU64 (c + 320)).toNat = (t.readU64 (c + 320)).toNat + l.toNat ∧
-    (s'.readU64 (c + 328)).toNat = (t.readU64 (c + 328)).toNat + 1 ∧
-    s'.readU64 (c + 304) = t.unixTimestamp ∧ s'.cpiHandler = t.cpiHandler ∧
+    s'.readU64 (d + 360) = satAdd (t.readU64 (d + 360)) v ∧
+    s'.readU64 (c + 312) = satAdd (t.readU64 (c + 312)) v ∧
+    s'.readU64 (c + 320) = satAdd (t.readU64 (c + 320)) l ∧
+    s'.readU64 (c + 328) = satAdd (t.readU64 (c + 328)) 1 ∧
+    s'.readU64 (c + 304) = t.unixTimestamp ∧
+    (t.readU64 (c + 304) = 0 ∨ (t.readU64 (c + 304) ≤ t.unixTimestamp ∧
+      t.readU64 (c + 376) ≤ t.unixTimestamp - t.readU64 (c + 304))) ∧ s'.cpiHandler = t.cpiHandler ∧
     (∃ L, s'.logs = L ++ event 6 v l t.unixTimestamp 0) ∧ s'.stackSp.toNat + 40 = t.stackSp.toNat ∧
     ∀ x : UInt64, t.stackSp.toNat ≤ x.toNat → Outside x (d + 208) → Outside x (d + 216) → Outside x (d + 360) →
       Outside x (c + 312) → Outside x (c + 320) → Outside x (c + 328) → Outside x (c + 304) →
@@ -192,17 +198,23 @@ theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
   unfold storeU64 log64 at h
   obtain ⟨_, t1, h1, h⟩ := bind_ok h; simp only [store64_run, SvmStep.ok.injEq] at h1; obtain ⟨-, rfl⟩ := h1
   obtain ⟨_, t2, h2, h⟩ := bind_ok h; simp only [store64_run, SvmStep.ok.injEq] at h2; obtain ⟨-, rfl⟩ := h2
-  obtain ⟨_, t3, h3, h⟩ := bind_ok h; obtain ⟨w3, hw3, o3, rfl⟩ := addAt_ok' h3
-  obtain ⟨_, t4, h4, h⟩ := bind_ok h; obtain ⟨w4, hw4, o4, rfl⟩ := addAt_ok' h4
-  obtain ⟨_, t5, h5, h⟩ := bind_ok h; obtain ⟨w5, hw5, o5, rfl⟩ := addAt_ok' h5
-  obtain ⟨_, t6, h6, h⟩ := bind_ok h; obtain ⟨w6, hw6, o6, rfl⟩ := addAt_ok' h6
+  obtain ⟨_, t3, h3, h⟩ := bind_ok h; obtain ⟨w3, hw3, o3, rfl⟩ := addStat_ok' h3
+  obtain ⟨_, t4, h4, h⟩ := bind_ok h; obtain ⟨w4, hw4, o4, rfl⟩ := addStat_ok' h4
+  obtain ⟨_, t5, h5, h⟩ := bind_ok h; obtain ⟨w5, hw5, o5, rfl⟩ := addStat_ok' h5
+  obtain ⟨_, t6, h6, h⟩ := bind_ok h; obtain ⟨w6, hw6, o6, rfl⟩ := addStat_ok' h6
   obtain ⟨now, t7, h7, h⟩ := bind_ok h
   obtain ⟨hnow, O7, sp7⟩ := currentTime_ok (by simpa only [stackSp_writeU64] using hsp) h7
+  obtain ⟨lst, t7a, h7a, h⟩ := bind_ok h
+  simp only [rawLoadU64_apply, SvmStep.ok.injEq] at h7a; obtain ⟨rfl, rfl⟩ := h7a
+  obtain ⟨iv, t7b, h7b, h⟩ := bind_ok h
+  simp only [rawLoadU64_apply, SvmStep.ok.injEq] at h7b; obtain ⟨rfl, rfl⟩ := h7b
+  obtain ⟨_, t7c, h7c, h⟩ := bind_ok h
+  obtain ⟨hreq, ht7⟩ := require_ok h7c; rw [ht7] at h
   obtain ⟨_, t8, h8, h⟩ := bind_ok h; simp only [store64_run, SvmStep.ok.injEq] at h8; obtain ⟨-, rfl⟩ := h8
   simp only [log64_run, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h
   simp only [logs_readU64, logs_mem, logs_cpiHandler]
   simp only [Launchpad.offResA, Launchpad.offResB, offVolume, cSolSpent, cLeanBurnt, cBuybacks, cLastBuyback,
-    clock_writeU64, stackSp_writeU64] at *
+    cBuybackInterval, clock_writeU64, stackSp_writeU64] at *
   have a0 : (d + 208).toNat = d.toNat + 208 := by addr_lin
   have a1 : (d + 216).toNat = d.toNat + 216 := by addr_lin
   have a2 : (d + 360).toNat = d.toNat + 360 := by addr_lin
@@ -210,6 +222,7 @@ theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
   have b1 : (c + 320).toNat = c.toNat + 320 := by addr_lin
   have b2 : (c + 328).toNat = c.toNat + 328 := by addr_lin
   have b3 : (c + 304).toNat = c.toNat + 304 := by addr_lin
+  have b4 : (c + 376).toNat = c.toNat + 376 := by addr_lin
   generalize d + 208 = q0 at *
   generalize d + 216 = q1 at *
   generalize d + 360 = q2 at *
@@ -217,26 +230,29 @@ theorem buybackTail_ok {c d nA nB v l : UInt64} {t s' : SvmState} {u : Unit}
   generalize c + 320 = q4 at *
   generalize c + 328 = q5 at *
   generalize c + 304 = q6 at *
+  generalize c + 376 = q7 at *
   simp (disch := omega) only [rd_same, rd_apart] at hw3 hw4 hw5 hw6
   subst hw3 hw4 hw5 hw6 hnow
   have R7 : ∀ a : UInt64, t.stackSp.toNat ≤ a.toNat → a.toNat + 8 < 2 ^ 64 → t7.readU64 a = _ :=
     fun a h1 h2 => O7.rd (by simpa only [stackSp_writeU64] using h1) h2
   try simp only [logs_readU64, logs_mem, logs_cpiHandler]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨_, rfl⟩, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ⟨_, rfl⟩, ?_, ?_⟩
   · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
     simp (disch := omega) only [rd_same, rd_apart]
   · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
     simp (disch := omega) only [rd_same, rd_apart]
   · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
-    simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
-  · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
-    simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
-  · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
-    simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
+    simp (disch := omega) only [rd_same, rd_apart]
   · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
     simp (disch := omega) only [rd_same, rd_apart]
-    rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl] at *; omega
+  · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
+    simp (disch := omega) only [rd_same, rd_apart]
+  · rw [rd_apart (by omega) (by omega) (by omega), R7 _ (by omega) (by omega)]
+    simp (disch := omega) only [rd_same, rd_apart]
   · exact rd_same _ _ _
+  · rw [R7 _ (by omega) (by omega), R7 _ (by omega) (by omega)] at hreq
+    simp (disch := omega) only [rd_same, rd_apart] at hreq
+    simpa only [Bool.or_eq_true, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq, ge_iff_le] using hreq
   · simp only [cpiHandler_writeU64]; rw [O7.1.handler]; simp only [cpiHandler_writeU64]
   · omega
   · intro x hx o0 o1 o2 o3 o4 o5 o6
@@ -482,11 +498,15 @@ structure BuybackDone (s s' : SvmState) (b : Buyback) (A B solIn minLean : UInt6
   supply : (s'.readU64 (b.leanMint + 124)).toNat + out.toNat = (s.readU64 (b.leanMint + 124)).toNat
   resA : s'.readU64 (b.pool + 88 + 208) = nA
   resB : s'.readU64 (b.pool + 88 + 216) = nB
-  volume : (s'.readU64 (b.pool + 88 + 360)).toNat = (s.readU64 (b.pool + 88 + 360)).toNat + solIn.toNat
-  solSpent : (s'.readU64 (b.cfg + 88 + 312)).toNat = (s.readU64 (b.cfg + 88 + 312)).toNat + solIn.toNat
-  leanBurnt : (s'.readU64 (b.cfg + 88 + 320)).toNat = (s.readU64 (b.cfg + 88 + 320)).toNat + out.toNat
-  buybacks : (s'.readU64 (b.cfg + 88 + 328)).toNat = (s.readU64 (b.cfg + 88 + 328)).toNat + 1
+  /-- The statistics (each stopping at `2^64 - 1`). -/
+  volume : s'.readU64 (b.pool + 88 + 360) = satAdd (s.readU64 (b.pool + 88 + 360)) solIn
+  solSpent : s'.readU64 (b.cfg + 88 + 312) = satAdd (s.readU64 (b.cfg + 88 + 312)) solIn
+  leanBurnt : s'.readU64 (b.cfg + 88 + 320) = satAdd (s.readU64 (b.cfg + 88 + 320)) out
+  buybacks : s'.readU64 (b.cfg + 88 + 328) = satAdd (s.readU64 (b.cfg + 88 + 328)) 1
   last : s'.readU64 (b.cfg + 88 + 304) = s.unixTimestamp
+  /-- There was no buyback before, or the last was at least Config's interval ago (by the clock). -/
+  interval : s.readU64 (b.cfg + 88 + 304) = 0 ∨ (s.readU64 (b.cfg + 88 + 304) ≤ s.unixTimestamp ∧
+    s.readU64 (b.cfg + 88 + 376) ≤ s.unixTimestamp - s.readU64 (b.cfg + 88 + 304))
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → ¬ MayAt s.mem b.bvault b.solVault x →
     ¬ MayAt s.mem b.leanVault b.burn x → ¬ BurnAt b.burn b.leanMint x →
     Outside x (b.pool + 88 + 208) → Outside x (b.pool + 88 + 216) → Outside x (b.pool + 88 + 360) →
@@ -527,11 +547,14 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
       burnSigned b.tok22 b.burn b.leanMint b.gauth x.fst leanDec (b.cfg + 8) authBump
       storeU64 (b.pool + 88) Launchpad.offResA x.2.snd
       storeU64 (b.pool + 88) Launchpad.offResB x.2.fst
-      addAt (b.pool + 88) offVolume solIn
-      addAt (b.cfg + 88) cSolSpent solIn
-      addAt (b.cfg + 88) cLeanBurnt x.fst
-      addAt (b.cfg + 88) cBuybacks 1
+      addStat (b.pool + 88) offVolume solIn
+      addStat (b.cfg + 88) cSolSpent solIn
+      addStat (b.cfg + 88) cLeanBurnt x.fst
+      addStat (b.cfg + 88) cBuybacks 1
       let now ← currentTime
+      let last ← rawLoadU64 (b.cfg + 88 + cLastBuyback)
+      let iv ← rawLoadU64 (b.cfg + 88 + cBuybackInterval)
+      SolanaM.require (last == 0 || (now >= last && now - last >= iv)) (Err.custom 17)
       storeU64 (b.cfg + 88) cLastBuyback now
       log64 6 solIn x.fst now 0 : SolanaM Unit) s = .ok u s') :
     ∃ out nB nA mid, BuybackDone s s' b A B solIn minLean lp out nB nA mid := by
@@ -651,7 +674,7 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
       Clear x 1 b.leanVault b.burn → ¬ BurnAt b.burn b.leanMint x → t3.mem x = s.mem x :=
     fun x h0 c1 c2 n => (bfr x (Or.inr (by omega)) n).trans (m2 x h0 c1 c2)
   -- the record updates
-  obtain ⟨T208, T216, T360, T312, T320, T328, T304, Th, Tl, Tsp, Tf⟩ :=
+  obtain ⟨T208, T216, T360, T312, T320, T328, T304, Tiv, Th, Tl, Tsp, Tf⟩ :=
     buybackTail_ok (c := b.cfg + 88) (d := b.pool + 88) (t := t3) (by omega) (by omega) (by omega) (by omega) k10
   have far : ∀ a : UInt64, b.cfg.toNat + 88 ≤ a.toNat → a.toNat + 8 ≤ b.cfg.toNat + 488 →
       t3.readU64 a = s.readU64 a := fun a h1 h2 => rd_of (by omega) (fun x h3 h4 =>
@@ -696,7 +719,7 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
     step := W1, resA := T208, resB := T216, burnAuth := bauth,
     solPaid := ?_, solGot := ?_, leanPaid := ?_, solChecked := ?_, leanChecked := ?_, lamportsSol := ?_,
     lamportsLean := ?_, midHeld := ?_, burnNet := ?_, supply := ?_,
-    volume := ?_, solSpent := ?_, leanBurnt := ?_, buybacks := ?_, last := ?_, frame := ?_,
+    volume := ?_, solSpent := ?_, leanBurnt := ?_, buybacks := ?_, last := ?_, interval := ?_, frame := ?_,
     gauthSigner := ?_, pauthSigner := ?_,
     ends := Logs.ends' (by logs_one) h0 (ck3 ▸ Tl), stack := ⟨by omega, by omega⟩ }⟩
   · have := (show (b.bvault + 152).toNat = b.bvault.toNat + 152 by lin)
@@ -750,6 +773,8 @@ theorem buybackFx_ok {b : Buyback} {A B solIn minLean : UInt64} {lp : UInt16} {s
   · rw [T320, far _ (by omega) (by omega)]
   · rw [T328, far _ (by omega) (by omega)]
   · rw [T304, ck3]
+  · rw [far (b.cfg + 88 + 304) (by omega) (by omega), far (b.cfg + 88 + 376) (by have := Cw 376 (by decide); simp only [UInt64.reduceToNat] at this; omega) (by have := Cw 376 (by decide); simp only [UInt64.reduceToNat] at this; omega), ck3] at Tiv
+    exact Tiv
   · intro x hx n1 n2 n3 o6 o7 o8 o9 o10 o11 o12
     rw [Tf x (by omega) o6 o7 o8 o9 o10 o11 o12, bfr x (Or.inr (by omega)) n3]
     have n1' : ¬ MayAt s4.mem b.bvault b.solVault x := by

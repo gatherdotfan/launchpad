@@ -11,6 +11,7 @@ import LaunchpadProofs.OpenPool
 import LaunchpadProofs.InitConfig
 import LaunchpadProofs.Buyback
 import LaunchpadProofs.LaunchMain
+import LaunchpadProofs.Witness
 
 /-!
 Every theorem in the `LaunchpadProofs` and `Launchpad` namespaces, found by walking the environment (not a

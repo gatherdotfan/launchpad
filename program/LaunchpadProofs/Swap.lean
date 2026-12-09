@@ -55,14 +55,14 @@ theorem ammTail_ok {d nA nB f c b tr v l1 l2 l3 : UInt64} {t s' : SvmState} {u :
       storeU64 d 208 nA
       storeU64 d 216 nB
       addLedgers d f c b tr
-      addAt d offVolume v
+      addStat d offVolume v
       log64 2 l1 l2 l3 f : SolanaM Unit) t = .ok u s') :
     s'.readU64 (d + 208) = nA ∧ s'.readU64 (d + 216) = nB ∧
     (s'.readU64 (d + 336)).toNat = (t.readU64 (d + 336)).toNat + c.toNat ∧
     (s'.readU64 (d + 344)).toNat = (t.readU64 (d + 344)).toNat + b.toNat ∧
     (s'.readU64 (d + 352)).toNat = (t.readU64 (d + 352)).toNat + tr.toNat ∧
-    (s'.readU64 (d + 368)).toNat = (t.readU64 (d + 368)).toNat + f.toNat ∧
-    (s'.readU64 (d + 360)).toNat = (t.readU64 (d + 360)).toNat + v.toNat ∧
+    s'.readU64 (d + 368) = satAdd (t.readU64 (d + 368)) f ∧
+    s'.readU64 (d + 360) = satAdd (t.readU64 (d + 360)) v ∧
     s'.stackSp = t.stackSp ∧ s'.cpiHandler = t.cpiHandler ∧
     ∀ x, Outside x (d + 208) → Outside x (d + 216) → Outside x (d + 336) → Outside x (d + 344) →
       Outside x (d + 352) → Outside x (d + 360) → Outside x (d + 368) → s'.mem x = t.mem x := by
@@ -73,8 +73,8 @@ theorem ammTail_ok {d nA nB f c b tr v l1 l2 l3 : UInt64} {t s' : SvmState} {u :
   obtain ⟨_, t5, h5, h4⟩ := bind_ok h4; obtain ⟨w5, hw5, o5, rfl⟩ := addAt_ok' h5
   obtain ⟨_, t6, h6, h4⟩ := bind_ok h4; obtain ⟨w6, hw6, o6, rfl⟩ := addAt_ok' h6
   obtain ⟨_, t7, h7, h4⟩ := bind_ok h4; obtain ⟨w7, hw7, o7, rfl⟩ := addAt_ok' h7
-  obtain ⟨w8, hw8, o8, rfl⟩ := addAt_ok' h4
-  obtain ⟨_, t9, h9, k9⟩ := bind_ok k4; obtain ⟨w9, hw9, o9, rfl⟩ := addAt_ok' h9
+  obtain ⟨w8, hw8, o8, rfl⟩ := addStat_ok' h4
+  obtain ⟨_, t9, h9, k9⟩ := bind_ok k4; obtain ⟨w9, hw9, o9, rfl⟩ := addStat_ok' h9
   simp only [log64_run, SvmStep.ok.injEq] at k9; obtain ⟨-, rfl⟩ := k9
   simp only [offCreatorOwed, offBuybackOwed, offTreasuryOwed, offFees, offVolume] at *
   have a0 : (d + 208).toNat = d.toNat + 208 := by addr_lin
@@ -101,8 +101,8 @@ theorem ammTail_ok {d nA nB f c b tr v l1 l2 l3 : UInt64} {t s' : SvmState} {u :
   · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
   · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
   · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
-  · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
-  · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
+  · simp (disch := omega) only [rd_same, rd_apart]
+  · simp (disch := omega) only [rd_same, rd_apart]
   · trivial
   · trivial
   · intro x h0 h1 h2 h3 h4 h5 h6
@@ -119,8 +119,8 @@ structure PoolMoved (s s' : SvmState) (t : Trade) (src1 dst1 src2 dst2 : Ptr) (n
   creatorOwed : (s'.readU64 (t.pool + 88 + 336)).toNat = (s.readU64 (t.pool + 88 + 336)).toNat + cr.toNat
   buybackOwed : (s'.readU64 (t.pool + 88 + 344)).toNat = (s.readU64 (t.pool + 88 + 344)).toNat + bb.toNat
   treasuryOwed : (s'.readU64 (t.pool + 88 + 352)).toNat = (s.readU64 (t.pool + 88 + 352)).toNat + tr.toNat
-  fees : (s'.readU64 (t.pool + 88 + 368)).toNat = (s.readU64 (t.pool + 88 + 368)).toNat + fee.toNat
-  volume : (s'.readU64 (t.pool + 88 + 360)).toNat = (s.readU64 (t.pool + 88 + 360)).toNat + v.toNat
+  fees : s'.readU64 (t.pool + 88 + 368) = satAdd (s.readU64 (t.pool + 88 + 368)) fee
+  volume : s'.readU64 (t.pool + 88 + 360) = satAdd (s.readU64 (t.pool + 88 + 360)) v
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → ¬ MayAt s.mem src1 dst1 x → ¬ MayAt s.mem src2 dst2 x →
     Outside x (t.pool + 88 + 208) → Outside x (t.pool + 88 + 216) → Outside x (t.pool + 88 + 336) →
     Outside x (t.pool + 88 + 344) → Outside x (t.pool + 88 + 352) → Outside x (t.pool + 88 + 360) →
@@ -232,7 +232,7 @@ theorem swapIn_ok {t : Trade} {A B amt minOut feeBps creatorBps : UInt64} {lp : 
       storeU64 (t.pool + 88) 208 y.2.snd
       storeU64 (t.pool + 88) 216 y.2.fst
       addLedgers (t.pool + 88) x.fst x.2.fst x.2.2.fst x.2.2.snd
-      addAt (t.pool + 88) offVolume amt
+      addStat (t.pool + 88) offVolume amt
       log64 2 1 amt y.fst x.fst : SolanaM Unit) s = .ok u s') :
     ∃ fee cr bb tr out nB nA, SwapInDone s s' t A B amt minOut feeBps creatorBps lp dec fee cr bb tr out nB nA := by
   have h0 := h
@@ -412,7 +412,7 @@ theorem swapOut_ok {t : Trade} {A B amt minOut feeBps creatorBps : UInt64} {lp :
       storeU64 (t.pool + 88) 208 x.2.fst
       storeU64 (t.pool + 88) 216 x.2.snd
       addLedgers (t.pool + 88) y.fst y.2.fst y.2.2.fst y.2.2.snd
-      addAt (t.pool + 88) offVolume x.fst
+      addStat (t.pool + 88) offVolume x.fst
       log64 2 0 x.fst amt y.fst : SolanaM Unit) s = .ok u s') :
     ∃ gross nA nB fee cr bb tr, SwapOutDone s s' t A B amt minOut feeBps creatorBps lp dec gross nA nB fee cr bb tr := by
   have h0 := h

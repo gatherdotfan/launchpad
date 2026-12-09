@@ -13,6 +13,7 @@ import LaunchpadProofs.OpenPool
 import LaunchpadProofs.InitConfig
 import LaunchpadProofs.Buyback
 import LaunchpadProofs.LaunchMain
+import LaunchpadProofs.Witness
 -- What each theorem rests on. LeanAmm.Math: Lean's own axioms (propext, Quot.sound), no sorry.
 -- LeanAmm.Verify: those, Classical.choice, and lean-svm's specification of its 128-bit multiply-and-
 -- divide, whose bit-level lemmas lean-svm proved with bv_decide (a SAT solver whose certificates Lean
@@ -97,3 +98,5 @@ import LaunchpadProofs.LaunchMain
 #print axioms LaunchpadProofs.launch_ok
 #print axioms LaunchpadProofs.launchLayout_nd
 #print axioms LaunchpadProofs.entrypoint_launch
+#print axioms LaunchpadProofs.Witness.witH_all
+#print axioms LaunchpadProofs.Witness.witFast_eq

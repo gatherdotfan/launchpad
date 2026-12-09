@@ -48,19 +48,20 @@ structure ParamsOk (s : SvmState) (ix : Ptr) : Prop where
   graduationMax : s.readU64 (ix + 17) ≤ capGraduation
   buybackPos : 0 < s.readU64 (ix + 25)
   buybackMax : s.readU64 (ix + 25) ≤ capBuyback
+  interval : s.readU64 (ix + 33) ≤ capBuybackInterval
 
-/-- Config's data (at `c`) after UpdateParams: the eight fee parameters, the graduation target and the
-buyback limit, copied from the instruction data (at `ix`); nothing else. -/
+/-- Config's data (at `c`) after UpdateParams: the eight fee parameters, the graduation target, the
+buyback limit and the least time between buybacks, copied from the instruction data (at `ix`); nothing else. -/
 def paramsSet (s : SvmState) (c ix : Ptr) : SvmState :=
-  (((((((((s.writeU16 (c + 272) (s.readU16 (ix + 1))).writeU16 (c + 274) (s.readU16 (ix + 3))).writeU16
+  ((((((((((s.writeU16 (c + 272) (s.readU16 (ix + 1))).writeU16 (c + 274) (s.readU16 (ix + 3))).writeU16
     (c + 276) (s.readU16 (ix + 5))).writeU16 (c + 278) (s.readU16 (ix + 7))).writeU16 (c + 280)
     (s.readU16 (ix + 9))).writeU16 (c + 282) (s.readU16 (ix + 11))).writeU16 (c + 284)
     (s.readU16 (ix + 13))).writeU16 (c + 286) (s.readU16 (ix + 15))).writeU64 (c + 288)
-    (s.readU64 (ix + 17))).writeU64 (c + 296) (s.readU64 (ix + 25))
+    (s.readU64 (ix + 17))).writeU64 (c + 296) (s.readU64 (ix + 25))).writeU64 (c + 376) (s.readU64 (ix + 33))
 
 theorem updateParams_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
     (h : updateParams a0 progId ixPtr ixLen s = .ok u s') :
-    33 ≤ ixLen ∧ AdminOk s a0 progId ∧ ParamsOk s ixPtr ∧
+    41 ≤ ixLen ∧ AdminOk s a0 progId ∧ ParamsOk s ixPtr ∧
     s' = paramsSet s (Spec.nextAcc s a0 + 88) ixPtr := by
   unfold updateParams cappedU16 loadU16 loadU64 storeU16 storeU64 AccountView.dataPtr at h
   run_simp at h
@@ -69,14 +70,15 @@ theorem updateParams_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmStat
   obtain ⟨rfl, rfl, hadm⟩ := adminAccounts_ok h1
   run_simp at h
   simp only [ite_err_ok, SvmStep.ok.injEq, Bool.and_eq_true, decide_eq_true_eq, cCurveFee, cCurveCreator,
-    cSnipeStart, cSnipeSlots, cDevBuyCap, cAmmLp, cAmmProtocol, cAmmCreator, cGraduation, cMaxBuyback] at h
-  obtain ⟨p1, p3, p5, p7, p9, p11, p13, p15, pc, ⟨g1, g2⟩, ⟨b1, b2⟩, -, rfl⟩ := h
-  exact ⟨hl, hadm, ⟨p1, p3, p5, p7, p9, p11, p13, p15, pc, g1, g2, b1, b2⟩, rfl⟩
+    cSnipeStart, cSnipeSlots, cDevBuyCap, cAmmLp, cAmmProtocol, cAmmCreator, cGraduation, cMaxBuyback,
+    cBuybackInterval] at h
+  obtain ⟨p1, p3, p5, p7, p9, p11, p13, p15, pc, ⟨g1, g2⟩, ⟨b1, b2⟩, iv, -, rfl⟩ := h
+  exact ⟨hl, hadm, ⟨p1, p3, p5, p7, p9, p11, p13, p15, pc, g1, g2, b1, b2, iv⟩, rfl⟩
 
 /-- The entrypoint: every successful run whose instruction is UpdateParams (byte 1). -/
 theorem entrypoint_updateParams {s s' : SvmState} {u : Unit}
     (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 1) :
-    nAcc s = 2 ∧ 33 ≤ s.readU64 (ixAt s) ∧ AdminOk s (acc s 0) (progIdOf s) ∧ ParamsOk s (ixAt s + 8) ∧
+    nAcc s = 2 ∧ 41 ≤ s.readU64 (ixAt s) ∧ AdminOk s (acc s 0) (progIdOf s) ∧ ParamsOk s (ixAt s + 8) ∧
     s' = paramsSet s (acc s 1 + 88) (ixAt s + 8) := by
   entry_intro h hop s hlen hn
   obtain ⟨g0, g1, g2, g3⟩ := updateParams_ok h
@@ -86,14 +88,12 @@ theorem entrypoint_updateParams {s s' : SvmState} {u : Unit}
 
 /-- SetLeanPool: the admin's checks; the third account is a pool of this program's, of LEAN (the mint Config
 records) against wSOL, already an AMM pool; its key is not all zeros (so the slot is filled) and not the
-keeper's; Config had no LEAN pool; and the only change is the pool's address, recorded in Config. -/
+keeper's; and the only change is the pool's address, recorded in Config (replacing any earlier one). -/
 theorem setLeanPool_ok {a0 progId : Ptr} {s s' : SvmState} {u : Unit}
     (h : setLeanPool a0 progId s = .ok u s') :
     let cfg := Spec.nextAcc s a0
     let pool := Spec.nextAcc s cfg
     AdminOk s a0 progId ∧ s.readU8 pool = 0xFF ∧ PoolRead s pool progId ∧
-    s.readU64 (cfg + 88 + 144) = 0 ∧ s.readU64 (cfg + 88 + 152) = 0 ∧
-    s.readU64 (cfg + 88 + 160) = 0 ∧ s.readU64 (cfg + 88 + 168) = 0 ∧
     key s (pool + 88 + 16) = key s (cfg + 88 + 112) ∧ key s (pool + 88 + 48) = wsolKey ∧
     s.readU8 (pool + 88 + 257) = phaseAmm ∧ key s (pool + 8) ≠ (0, 0, 0, 0) ∧
     key s (cfg + 88 + 48) ≠ key s (pool + 8) ∧
@@ -101,7 +101,7 @@ theorem setLeanPool_ok {a0 progId : Ptr} {s s' : SvmState} {u : Unit}
   unfold setLeanPool at h
   obtain ⟨cfg, s1, h1, h⟩ := bind_ok h
   obtain ⟨rfl, rfl, hadm⟩ := adminAccounts_ok h1
-  unfold nextDistinct AccountView.requireNonDup loadU64 loadU8 AccountView.dataPtr AccountView.keyPtr at h
+  unfold nextDistinct AccountView.requireNonDup loadU8 AccountView.dataPtr AccountView.keyPtr at h
   run_simp at h
   simp only [ite_err_ok, ABI.nonDupMarker] at h
   obtain ⟨hnd, h⟩ := h
@@ -112,8 +112,8 @@ theorem setLeanPool_ok {a0 progId : Ptr} {s s' : SvmState} {u : Unit}
   simp only [ite_err_ok, SvmStep.ok.injEq, Bool.and_eq_true, beq_iff_eq, UInt64.reduceAdd, cLeanPool, cLeanMint,
     Launchpad.offMintA, Launchpad.offMintB, offPhase, cKeeper, phaseAmm, UInt64.add_zero, Bool.not_eq_true',
     Bool.and_eq_false_iff, decide_eq_false_iff_not] at h
-  obtain ⟨⟨⟨⟨z0, z1⟩, z2⟩, z3⟩, hm, ⟨⟨⟨w0, w1⟩, w2⟩, w3⟩, hph, hz, hk, -, rfl⟩ := h
-  refine ⟨hadm, hnd, hp, z0, z1, z2, z3, hm, by simp only [key, wsolKey, w0, w1, w2, w3], hph, ?_, hk, rfl⟩
+  obtain ⟨hm, ⟨⟨⟨w0, w1⟩, w2⟩, w3⟩, hph, hz, hk, -, rfl⟩ := h
+  refine ⟨hadm, hnd, hp, hm, by simp only [key, wsolKey, w0, w1, w2, w3], hph, ?_, hk, rfl⟩
   intro e
   simp only [key, Prod.mk.injEq] at e
   obtain ⟨e0, e1, e2, e3⟩ := e
@@ -122,7 +122,7 @@ theorem setLeanPool_ok {a0 progId : Ptr} {s s' : SvmState} {u : Unit}
 
 
 /-- SetRole: the admin's checks; a third account, not a duplicate; and, by the instruction's second byte, the
-third account's address becomes Config's keeper (0, if it is not Config's LEAN pool) or admin (1), or, if it is
+third account's address becomes Config's keeper (0, if it is not Config's LEAN pool) or admin (1, if it signed), or, if it is
 a wSOL token account other than Config's buyback vault, its treasury (2). Nothing else changes. -/
 theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u : Unit}
     (h : setRole a0 progId ixPtr ixLen s = .ok u s') :
@@ -131,7 +131,7 @@ theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u
     2 ≤ ixLen ∧ AdminOk s a0 progId ∧ s.readU8 target = 0xFF ∧
     ((s.readU8 (ixPtr + 1) = 0 ∧ key s (cfg + 88 + 144) ≠ key s (target + 8) ∧
        s' = keyCopy s (cfg + 88 + 48) (target + 8)) ∨
-     (s.readU8 (ixPtr + 1) = 1 ∧ s' = keyCopy s (cfg + 88 + 16) (target + 8)) ∨
+     (s.readU8 (ixPtr + 1) = 1 ∧ s.readU8 (target + 1) ≠ 0 ∧ s' = keyCopy s (cfg + 88 + 16) (target + 8)) ∨
      (s.readU8 (ixPtr + 1) = 2 ∧ WsolAccount s target ∧ key s (cfg + 88 + 176) ≠ key s (target + 8) ∧
        s' = keyCopy s (cfg + 88 + 80) (target + 8))) := by
   unfold setRole at h
@@ -139,7 +139,8 @@ theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u
   obtain ⟨hl, h⟩ := ite_err_ok.mp h
   obtain ⟨cfg, s1, h1, h⟩ := bind_ok h
   obtain ⟨rfl, rfl, hadm⟩ := adminAccounts_ok h1
-  unfold nextDistinct AccountView.requireNonDup loadU8 AccountView.dataPtr AccountView.keyPtr at h
+  unfold nextDistinct AccountView.requireNonDup loadU8 AccountView.dataPtr AccountView.keyPtr
+    AccountView.isSigner at h
   set_option simprocs false in simp only [bind_bind', load8_bind, nextCursor_bind, require_bind, pure_bind',
     ite_err_ok] at h
   obtain ⟨hnd, h⟩ := h
@@ -151,9 +152,10 @@ theorem setRole_ok {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} {u
       SvmStep.ok.injEq, cKeeper, cLeanPool, ite_err_ok, Bool.not_eq_true', decide_eq_false_iff_not] at h
     exact Or.inl ⟨rfl, h.1, h.2.2.symm⟩
   by_cases w1 : w = 1
-  · subst w1; simp (config := { decide := true }) only [beq_self_eq_true, ite_true, ite_false, pubkeyCopy_run,
-      SvmStep.ok.injEq, cAdmin] at h
-    exact Or.inr (Or.inl ⟨rfl, h.2.symm⟩)
+  · subst w1; simp (config := { decide := true }) only [beq_self_eq_true, ite_true, ite_false] at h
+    run_simp at h
+    simp only [ite_err_ok, SvmStep.ok.injEq, cAdmin, bne_iff_ne, ne_eq] at h
+    exact Or.inr (Or.inl ⟨rfl, h.1, h.2.2.symm⟩)
   by_cases w2 : w = 2
   · subst w2; simp (config := { decide := true }) only [beq_self_eq_true, ite_true, ite_false] at h
     obtain ⟨_, s2, h2, h⟩ := bind_ok h
@@ -173,8 +175,6 @@ theorem entrypoint_setLeanPool {s s' : SvmState} {u : Unit}
     (h : Launchpad.entrypoint 0x400000000 s = .ok u s') (hop : opOf s = 3) :
     nAcc s = 3 ∧ 1 ≤ s.readU64 (ixAt s) ∧ AdminOk s (acc s 0) (progIdOf s) ∧ s.readU8 (acc s 2) = 0xFF ∧
     PoolRead s (acc s 2) (progIdOf s) ∧
-    s.readU64 (acc s 1 + 88 + 144) = 0 ∧ s.readU64 (acc s 1 + 88 + 152) = 0 ∧
-    s.readU64 (acc s 1 + 88 + 160) = 0 ∧ s.readU64 (acc s 1 + 88 + 168) = 0 ∧
     key s (acc s 2 + 88 + 16) = key s (acc s 1 + 88 + 112) ∧ key s (acc s 2 + 88 + 48) = wsolKey ∧
     s.readU8 (acc s 2 + 88 + 257) = phaseAmm ∧ key s (acc s 2 + 8) ≠ (0, 0, 0, 0) ∧
     key s (acc s 1 + 88 + 48) ≠ key s (acc s 2 + 8) ∧
@@ -193,7 +193,7 @@ theorem entrypoint_setRole {s s' : SvmState} {u : Unit}
     nAcc s = 3 ∧ 2 ≤ s.readU64 (ixAt s) ∧ AdminOk s (acc s 0) (progIdOf s) ∧ s.readU8 (acc s 2) = 0xFF ∧
     ((s.readU8 (ixAt s + 8 + 1) = 0 ∧ key s (acc s 1 + 88 + 144) ≠ key s (acc s 2 + 8) ∧
        s' = keyCopy s (acc s 1 + 88 + 48) (acc s 2 + 8)) ∨
-     (s.readU8 (ixAt s + 8 + 1) = 1 ∧ s' = keyCopy s (acc s 1 + 88 + 16) (acc s 2 + 8)) ∨
+     (s.readU8 (ixAt s + 8 + 1) = 1 ∧ s.readU8 (acc s 2 + 1) ≠ 0 ∧ s' = keyCopy s (acc s 1 + 88 + 16) (acc s 2 + 8)) ∨
      (s.readU8 (ixAt s + 8 + 1) = 2 ∧ WsolAccount s (acc s 2) ∧ key s (acc s 1 + 88 + 176) ≠ key s (acc s 2 + 8) ∧
       s' = keyCopy s (acc s 1 + 88 + 80) (acc s 2 + 8))) := by
   entry_intro h hop s hlen hn

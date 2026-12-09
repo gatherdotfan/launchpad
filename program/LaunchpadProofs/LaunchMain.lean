@@ -113,18 +113,18 @@ structure LaunchOk (s : SvmState) (progId ixPtr ixLen : Ptr) (l : Launch) : Prop
 /-- What a launch did before the creator's buy, from the state `s` before to `t`: the pool's record (`PoolRecord`,
 at the slot the launch ran in); the mint's supply, all in the token vault; the mint's minting authority revoked
 (its 36 bytes zero); the rest of the mint's first 234 bytes (decimals, no freezing authority, the metadata pointer to
-itself) as they were; Config's count of launches up by one; nothing else above the stack changed, outside the
+itself) as they were; Config's count of launches up by one (stopping at `2^64 - 1`); nothing else above the stack changed, outside the
 mint's account and the 10 KiB after its data (the metadata, which Token-2022 wrote there); the clock, and the
 handler, as they were. -/
 structure Launched (s t : SvmState) (l : Launch) (bump : UInt8) : Prop where
   record : PoolRecord s t (l.pool + 88) (l.cfg + 88) bump l.mint l.wsolMint l.vaultA l.vaultB l.lpMint l.auth
-    l.creator s.slot
+    l.creator l.cfg s.slot
   minted : t.readU64 (l.mint + 88 + 36) = Launchpad.supply
   vaultGot : t.readU64 (l.vaultA + 88 + 64) = Launchpad.supply
   revoked : ∀ x : UInt64, (l.mint + 88).toNat ≤ x.toNat → x.toNat < (l.mint + 88).toNat + 36 → t.mem x = 0
   mintKept : ∀ x : UInt64, (l.mint + 88).toNat + 44 ≤ x.toNat → x.toNat < (l.mint + 88).toNat + 234 →
     t.mem x = s.mem x
-  launches : (t.readU64 (l.cfg + 88 + 352)).toNat = (s.readU64 (l.cfg + 88 + 352)).toNat + 1
+  launches : t.readU64 (l.cfg + 88 + 352) = satAdd (s.readU64 (l.cfg + 88 + 352)) 1
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat →
     (x.toNat < l.mint.toNat + 80 ∨ l.mint.toNat + 88 + 560 ≤ x.toNat) →
     (x.toNat < l.pool.toNat + 88 ∨ l.pool.toNat + 88 + 512 ≤ x.toNat) →
@@ -197,7 +197,9 @@ def LaunchDone (s s' : SvmState) (l : Launch) (progId ixPtr ixLen : Ptr) : Prop 
       some (bytesAt s.mem (l.auth + 8) 32)) ∧
   ∃ t : SvmState, Launched s t l (s.mem (ixPtr + 1)) ∧ LaunchMetadata s t l.mint ixPtr ∧
     (s.readU64 (ixPtr + 2) = 0 → s'.mem = t.mem ∧ Ends s s' (event 1 s.slot 0 0 0)) ∧
-    (0 < s.readU64 (ixPtr + 2) → ∀ P : ByteArray → Prop, TransferSpecAll s.cpiHandler tokenProgramKey →
+    (0 < s.readU64 (ixPtr + 2) →
+      165 ≤ s.readU64 (l.creatorA + 80) ∧ key s (l.creatorA + 88 + 32) = key s (l.creator + 8) ∧
+      ∀ P : ByteArray → Prop, TransferSpecAll s.cpiHandler tokenProgramKey →
       TransferSpec P s.cpiHandler token2022Key → MintLocal P t l.mint → ∃ out net leg fee cr bb tr,
       Bought t s' l.trade (s.readU64 (ixPtr + 2)) (s.readU64 (ixPtr + 10)) 0 out net leg fee cr bb tr ∧
       out ≤ Launchpad.supply / 10000 * (s.readU16 (l.cfg + 88 + 280)).toUInt64 ∧
@@ -460,14 +462,14 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
   obtain ⟨_, t8, h8, k⟩ := bind_ok k
   have o8 : Only s t8 := o7.trans (Only.of_run h8)
   have PW := writeLaunchPool_ok (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin)
-    (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) h8
+    (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) (by lin) h8
   have G8 : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → (LFar a1 a2 a4 x ∨ LKept a1 x) → t8.mem x = s.mem x :=
     fun x hx hf => (PW.frame x (by rw [e_d]; unfold LFar LKept at hf; omega)).trans (G7 x hx hf)
   obtain ⟨_, t9, h9, k⟩ := bind_ok k
-  obtain ⟨w, hw, hwo, rfl⟩ := addAt_ok' h9
+  obtain ⟨w, hw, hwo, rfl⟩ := addStat_ok' h9
   simp only [cLaunches] at hw
-  have o9 := o8.trans (Only.writeU64 t8 (a7 + 88 + 352) (w + 1))
-  generalize eT9 : t8.writeU64 (a7 + 88 + 352) (w + 1) = t9 at k
+  have o9 := o8.trans (Only.writeU64 t8 (a7 + 88 + 352) (satAdd w 1))
+  generalize eT9 : t8.writeU64 (a7 + 88 + 352) (satAdd w 1) = t9 at k
   rw [eT9] at o9
   clear h9
   have e_cl : (a7 + 88 + 352).toNat = a7.toNat + 440 := by lin
@@ -495,11 +497,11 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
   have sp9n : t9.stackSp.toNat = t7.stackSp.toNat := by rw [sp9]
   rw [sl6] at PW
   -- the record, as read in `s`
-  have REC : PoolRecord s t9 (a2 + 88) (a7 + 88) (s.mem (ixPtr + 1)) a1 a8 a4 a5 a6 a3 a0 s.slot := by
+  have REC : PoolRecord s t9 (a2 + 88) (a7 + 88) (s.mem (ixPtr + 1)) a1 a8 a4 a5 a6 a3 a0 a7 s.slot := by
     refine PoolRecord.transport (by rw [e_d]; omega) (by rw [e_c]; omega) (by omega) (by omega) (by omega) (by omega)
-      (by omega) (by omega) (by omega) ?_ ?_ ?_ PW.record
+      (by omega) (by omega) (by omega) (by omega) ?_ ?_ ?_ PW.record
     · simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro x h1 h2 <;>
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro x h1 h2 <;>
         exact (G7 x (by omega) (Or.inl (by unfold LFar; omega))).symm
     · intro x h1 h2; rw [e_c] at h1 h2; exact (G7 x (by omega) (Or.inl (by unfold LFar; omega))).symm
     · intro x h1 h2; rw [e_d] at h1 h2; exact F9 x (by omega)
@@ -534,12 +536,11 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
       dsimp only at h1 h2
       have e88 : (a1 + 88).toNat = a1.toNat + 88 := by lin
       exact G9 x (by omega) (Or.inr ⟨by omega, by omega⟩) (by omega)
-    · show (t9.readU64 (a7 + 88 + 352)).toNat = (s.readU64 (a7 + 88 + 352)).toNat + 1
+    · show t9.readU64 (a7 + 88 + 352) = satAdd (s.readU64 (a7 + 88 + 352)) 1
       have hs : s.readU64 (a7 + 88 + 352) = w := by
         rw [← hw, rd_of (a := a7 + 88 + 352) (by lin) fun x h1 h2 =>
           G8 x (by omega) (Or.inl (by unfold LFar; omega))]
-      rw [← eT9, rd_same, hs, UInt64.toNat_add]
-      simp only [UInt64.reduceToNat] at hwo ⊢; omega
+      rw [← eT9, rd_same, hs]
     · intro x hx hm hp ho hc
       dsimp only at hx hm hp ho hc
       have ho' : x.toNat < a4.toNat + 152 ∨ a4.toNat + 160 ≤ x.toNat := by
@@ -608,8 +609,19 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
     refine ⟨rfl, ?_⟩
     rw [show t6.slot = s.slot from o6.slot]
     exact Ends.of_only o9 (ends_log64 _ _ _ _ _ _)
-  · intro h0 P hT hT22 hPm
+  · intro h0
     simp only [show s.readU64 (ixPtr + 2) > 0 from h0, ↓reduceIte] at k
+    -- the destination of the tokens: a token account of the creator's
+    obtain ⟨dl, s1a, hl1, k⟩ := bind_ok k
+    simp only [rawLoadU64_apply, SvmStep.ok.injEq] at hl1; obtain ⟨hdl, hs1a⟩ := hl1; rw [← hs1a] at k
+    obtain ⟨_, s1b, hr1, k⟩ := bind_ok k
+    obtain ⟨fa, hs1b⟩ := require_ok hr1; rw [hs1b] at k
+    obtain ⟨pe, s1c, hp1, k⟩ := bind_ok k
+    rw [Kit.pubkeyEq_eq] at hp1; simp only [SvmStep.ok.injEq] at hp1; obtain ⟨hpe, hs1c⟩ := hp1; rw [← hs1c] at k
+    obtain ⟨_, s1d, hr2, k⟩ := bind_ok k
+    obtain ⟨fb, hs1d⟩ := require_ok hr2; rw [hs1d] at k
+    rw [← hdl] at fa; rw [← hpe] at fb
+    simp only [decide_eq_true_eq, ge_iff_le] at fa fb
     obtain ⟨r, s1, hb1, kb1⟩ := bind_ok k
     obtain ⟨_, s2, hr, kb2⟩ := bind_ok kb1
     obtain ⟨hc, e2⟩ := require_ok hr
@@ -651,6 +663,17 @@ theorem launch_ok {a0 progId ixPtr ixLen : Ptr} {s s' : SvmState} {u : Unit}
       fun a h0 h1 h2 h3 => by
         have e : (a + 8).toNat = a.toNat + 8 := by lin
         exact key_frame (by omega) fun x x1 x2 => G9 x (by omega) (Or.inl (by unfold LFar; omega)) (by omega)
+    have fa' : 165 ≤ s.readU64 (a12 + 80) := by
+      have e : (a12 + 80).toNat = a12.toNat + 80 := by lin
+      rwa [rdF (a12 + 80) (by omega) (by omega) (by unfold LFar; omega) (by unfold LFar; lin) (by omega)] at fa
+    have fb' : key s (a12 + 88 + 32) = key s (a0 + 8) := by
+      have e : (a12 + 88 + 32).toNat = a12.toNat + 120 := by lin
+      have e0 : (a0 + 8).toNat = a0.toNat + 8 := by lin
+      rwa [key_frame (p := a12 + 88 + 32) (by omega) fun x x1 x2 => G9 x (by omega) (Or.inl (by unfold LFar; omega))
+          (by omega),
+        key_frame (p := a0 + 8) (by omega) fun x x1 x2 => G9 x (by omega) (Or.inl (by unfold LFar; omega))
+          (by omega)] at fb
+    refine ⟨fa', fb', fun P hT hT22 hPm => ?_⟩
     obtain ⟨net, leg, fee, cr, bb, tr, B, hl⟩ := curveBuyL_ok (s0 := t9) (StackOnly.refl t9) (by omega) (by omega) hLT
       (by simp only [Launch.trade]; rw [kk a10 (by omega) (by omega) (by omega) (by omega)]; exact kT)
       (by simp only [Launch.trade]; rw [kk a11 (by omega) (by omega) (by omega) (by omega)]; exact k22)

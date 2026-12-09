@@ -370,7 +370,7 @@ theorem key_eq_of {s : SvmState} {p w0 w1 w2 w3 : UInt64} (h0 : s.readU64 p = w0
 /-- Config's record after an initialization, from the state `t` the three System calls left, written in the order
 the program writes it: magic, layout version, Config's bump, the authority's bump, the admin (the authority that
 signed), the keeper, the treasury, the LEAN mint, the buyback vault, the burn account, the global authority, then
-the default parameters (`writeDefaults`). -/
+the default parameters (`writeDefaults`), the least time between buybacks (an hour) last. -/
 def initedConfig (t : SvmState) (w : InitAccounts) (bump authBump : UInt8) : SvmState :=
   let c := w.cfg + 88
   let t1 := (((t.writeU64 c configMagic).writeU8 (c + cVersion) layoutVersion).writeU8 (c + cBump) bump).writeU8
@@ -381,7 +381,7 @@ def initedConfig (t : SvmState) (w : InitAccounts) (bump authBump : UInt8) : Svm
   let t3 := (((((((t2.writeU16 (c + cCurveFee) 100).writeU16 (c + cCurveCreator) 5).writeU16 (c + cSnipeStart) 400).writeU16
     (c + cSnipeSlots) 25).writeU16 (c + cDevBuyCap) 500).writeU16 (c + cAmmLp) 25).writeU16 (c + cAmmProtocol) 5).writeU16
     (c + cAmmCreator) 5
-  (t3.writeU64 (c + cGraduation) 50000000000).writeU64 (c + cMaxBuyback) 250000000
+  ((t3.writeU64 (c + cGraduation) 50000000000).writeU64 (c + cMaxBuyback) 250000000).writeU64 (c + cBuybackInterval) 3600
 
 /-- What a successful InitConfig did, from the state `s` before to `s'` after (`initConfig_ok`). -/
 def InitRun (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=

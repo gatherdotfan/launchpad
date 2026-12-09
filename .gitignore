@@ -21,6 +21,7 @@ secrets/
 .secrets/
 # the local validator's ledger, keys and generated config (local/start.sh)
 local/.state/
+local/.state-*/
 
 # ---------------------------------------------------------------- build output
 .lake/

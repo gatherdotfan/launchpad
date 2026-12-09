@@ -34,8 +34,9 @@ export const ERRORS = {
   1: "the config is not this program's", 2: "only the admin may", 3: "above its cap", 4: "not in this phase",
   5: "the price moved past your slippage limit", 6: "only the keeper may", 7: "not the creator's account",
   8: "only the upgrade authority may", 9: "the mint is not fit for a launch", 10: "only pairs against SOL",
-  11: "the mint has a freeze authority", 12: "over the creator-buy cap", 13: "the LEAN pool is already set",
+  11: "the mint has a freeze authority", 12: "over the creator-buy cap", 13: "the LEAN pool is already set (no longer raised)",
   14: "nothing to do", 15: "name, symbol or URI too long", 16: "not the account Config records",
+  17: "too soon after the last buyback", 18: "not the pool's own Config",
 };
 
 // ------------------------------------------------------------------ addresses
@@ -68,6 +69,7 @@ export function parseConfig(address, data) {
     graduationSol: u64(b, 288), maxBuybackSol: u64(b, 296), lastBuyback: u64(b, 304),
     solSpent: u64(b, 312), leanBurnt: u64(b, 320), buybacks: u64(b, 328), treasurySwept: u64(b, 336),
     creatorPaid: u64(b, 344), launches: u64(b, 352), graduations: u64(b, 360), buybackSwept: u64(b, 368),
+    buybackInterval: u64(b, 376),
   };
 }
 
@@ -84,6 +86,7 @@ export function parsePool(address, data) {
     creator: key(b, 280), launchSlot: u64(b, 312), graduationSol: u64(b, 320), lockedShares: u64(b, 328),
     creatorOwed: u64(b, 336), buybackOwed: u64(b, 344), treasuryOwed: u64(b, 352),
     volume: u64(b, 360), fees: u64(b, 368), creatorPaid: u64(b, 376), toBuyback: u64(b, 384), toTreasury: u64(b, 392),
+    config: key(b, 400),
   };
 }
 
@@ -225,17 +228,20 @@ export function initConfigIx(program, { authority, keeper, treasury, leanMint })
     meta(treasury), meta(keeper), meta(SYSTEM), meta(TOKEN), meta(TOKEN_2022),
   ], [0, bump, authBump]);
 }
-/** `params`: the eight bps values (as Config's), graduation and max buyback in lamports. */
+/** `params`: the eight bps values (as Config's), graduation and max buyback in lamports, and the least time
+ * between buybacks in seconds (`buybackInterval`, at most 7 days; required, since 0 removes the limit). */
 export function updateParamsIx(program, admin, p) {
   const [config] = configAddress(program);
+  if (p.buybackInterval === undefined) throw new Error("buybackInterval is required (seconds; 0 removes the limit)");
   const bps = [p.curveFeeBps, p.curveCreatorBps, p.snipeStartBps, p.snipeSlots, p.devBuyCapBps, p.ammLpBps, p.ammProtocolBps, p.ammCreatorBps];
   return ix(program, [meta(admin, false, true), meta(config, true)],
-    Buffer.concat([Buffer.from([1]), ...bps.map(le16), le64(p.graduationSol), le64(p.maxBuybackSol)]));
+    Buffer.concat([Buffer.from([1]), ...bps.map(le16), le64(p.graduationSol), le64(p.maxBuybackSol), le64(p.buybackInterval)]));
 }
+/** A new keeper, admin or treasury. A new admin must sign the transaction too. */
 export function setRoleIx(program, admin, what, target) {
   const [config] = configAddress(program);
   const code = { keeper: 0, admin: 1, treasury: 2 }[what];
-  return ix(program, [meta(admin, false, true), meta(config, true), meta(target)], [2, code]);
+  return ix(program, [meta(admin, false, true), meta(config, true), meta(target, false, what === "admin")], [2, code]);
 }
 export function setLeanPoolIx(program, admin, pool) {
   const [config] = configAddress(program);

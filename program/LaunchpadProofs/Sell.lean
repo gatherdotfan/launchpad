@@ -36,15 +36,15 @@ theorem sellTail_ok {d A B k g f c b tr : UInt64} {t s' : SvmState} {u : Unit}
       storeU64 d 208 v
       storeU64 d 216 (B - g)
       addLedgers d f c b tr
-      addAt d offVolume g
+      addStat d offVolume g
       log64 2 0 g k f : SolanaM Unit) t = .ok u s') :
     A.toNat + k.toNat < 2 ^ 64 ∧
     s'.readU64 (d + 208) = A + k ∧ s'.readU64 (d + 216) = B - g ∧
     (s'.readU64 (d + 336)).toNat = (t.readU64 (d + 336)).toNat + c.toNat ∧
     (s'.readU64 (d + 344)).toNat = (t.readU64 (d + 344)).toNat + b.toNat ∧
     (s'.readU64 (d + 352)).toNat = (t.readU64 (d + 352)).toNat + tr.toNat ∧
-    (s'.readU64 (d + 368)).toNat = (t.readU64 (d + 368)).toNat + f.toNat ∧
-    (s'.readU64 (d + 360)).toNat = (t.readU64 (d + 360)).toNat + g.toNat ∧
+    s'.readU64 (d + 368) = satAdd (t.readU64 (d + 368)) f ∧
+    s'.readU64 (d + 360) = satAdd (t.readU64 (d + 360)) g ∧
     s'.stackSp = t.stackSp ∧ s'.cpiHandler = t.cpiHandler ∧
     ∀ x, Outside x (d + 208) → Outside x (d + 216) → Outside x (d + 336) → Outside x (d + 344) →
       Outside x (d + 352) → Outside x (d + 360) → Outside x (d + 368) → s'.mem x = t.mem x := by
@@ -57,8 +57,8 @@ theorem sellTail_ok {d A B k g f c b tr : UInt64} {t s' : SvmState} {u : Unit}
   obtain ⟨_, t5, h5, h4⟩ := bind_ok h4; obtain ⟨w5, hw5, o5, rfl⟩ := addAt_ok' h5
   obtain ⟨_, t6, h6, h4⟩ := bind_ok h4; obtain ⟨w6, hw6, o6, rfl⟩ := addAt_ok' h6
   obtain ⟨_, t7, h7, h4⟩ := bind_ok h4; obtain ⟨w7, hw7, o7, rfl⟩ := addAt_ok' h7
-  obtain ⟨w8, hw8, o8, rfl⟩ := addAt_ok' h4
-  obtain ⟨_, t9, h9, h⟩ := bind_ok h; obtain ⟨w9, hw9, o9, rfl⟩ := addAt_ok' h9
+  obtain ⟨w8, hw8, o8, rfl⟩ := addStat_ok' h4
+  obtain ⟨_, t9, h9, h⟩ := bind_ok h; obtain ⟨w9, hw9, o9, rfl⟩ := addStat_ok' h9
   simp only [log64_run, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h
   simp only [offCreatorOwed, offBuybackOwed, offTreasuryOwed, offFees, offVolume] at *
   have a0 : (d + 208).toNat = d.toNat + 208 := by addr_lin
@@ -86,8 +86,8 @@ theorem sellTail_ok {d A B k g f c b tr : UInt64} {t s' : SvmState} {u : Unit}
   · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
   · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
   · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
-  · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
-  · simp (disch := omega) only [rd_same, rd_apart]; rw [UInt64.toNat_add]; omega
+  · simp (disch := omega) only [rd_same, rd_apart]
+  · simp (disch := omega) only [rd_same, rd_apart]
   · trivial
   · trivial
   · intro x h0 h1 h2 h3 h4 h5 h6
@@ -131,8 +131,8 @@ structure Sold (s s' : SvmState) (t : Trade) (tokens minSol extra gross fee cr b
   creatorOwed : (s'.readU64 (t.pool + 88 + 336)).toNat = (s.readU64 (t.pool + 88 + 336)).toNat + cr.toNat
   buybackOwed : (s'.readU64 (t.pool + 88 + 344)).toNat = (s.readU64 (t.pool + 88 + 344)).toNat + bb.toNat
   treasuryOwed : (s'.readU64 (t.pool + 88 + 352)).toNat = (s.readU64 (t.pool + 88 + 352)).toNat + tr.toNat
-  fees : (s'.readU64 (t.pool + 88 + 368)).toNat = (s.readU64 (t.pool + 88 + 368)).toNat + fee.toNat
-  volume : (s'.readU64 (t.pool + 88 + 360)).toNat = (s.readU64 (t.pool + 88 + 360)).toNat + gross.toNat
+  fees : s'.readU64 (t.pool + 88 + 368) = satAdd (s.readU64 (t.pool + 88 + 368)) fee
+  volume : s'.readU64 (t.pool + 88 + 360) = satAdd (s.readU64 (t.pool + 88 + 360)) gross
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → ¬ MayAt s.mem t.userA t.vaultA x →
     ¬ MayAt s.mem t.vaultB t.userB x →
     Outside x (t.pool + 88 + 208) → Outside x (t.pool + 88 + 216) → Outside x (t.pool + 88 + 336) →

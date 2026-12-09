@@ -208,7 +208,7 @@ def OpenLayout (s : SvmState) (pool : Ptr) : Prop :=
 the program writes it: all of the record zero first (`zeroFill`, so every byte the list below leaves out is 0:
 the reserves, shares, fee ledgers and volume among them), then the magic, bump, the two decimals, the LP fee from Config, the six addresses, the layout
 version, the AMM phase, the kind (opened, not graduated), the LP and protocol fees from Config, no creator fee,
-and the locked shares. -/
+the locked shares, and Config's address (the only Config Sweep, Graduate and Claim will take with the pool). -/
 def openedPool (t : SvmState) (w : OpenAccounts) (bump decA decB : UInt8) : SvmState :=
   let d := w.pool + 88
   let t0 := zeroFill t d Launchpad.poolSize
@@ -219,7 +219,7 @@ def openedPool (t : SvmState) (w : OpenAccounts) (bump decA decB : UInt8) : SvmS
     (d + 80) (w.vaultA + 8)) (d + 112) (w.vaultB + 8)) (d + 144) (w.lpMint + 8)) (d + 176) (w.auth + 8)
   let t4 := (((t3.writeU8 (d + 256) 1).writeU8 (d + 257) 2).writeU8 (d + 258) 1).writeU16 (d + 268) lp
   let t5 := t4.writeU16 (d + 270) (t4.readU16 (w.cfg + 88 + 284))
-  (t5.writeU16 (d + 272) 0).writeU64 (d + 328) locked
+  keyCopy ((t5.writeU16 (d + 272) 0).writeU64 (d + 328) locked) (d + 400) (w.cfg + 8)
 
 /-- What a successful OpenPool did, from the state `s` before to `s'` after (`openPool_ok`). -/
 def OpenRun (s s' : SvmState) (a0 progId ixPtr ixLen : UInt64) : Prop :=
@@ -383,7 +383,7 @@ theorem openPool_run {a0 progId ixPtr : Ptr} {ixLen : UInt64} {s s' : SvmState} 
     simp only [openedPool, Launchpad.offBump, Launchpad.offDecA, Launchpad.offDecB, Launchpad.offFee,
       Launchpad.offMintA, Launchpad.offMintB, Launchpad.offVaultA, Launchpad.offVaultB, Launchpad.offLpMint,
       Launchpad.offAuth, offVersion, offPhase, offKind, offAmmLp, offAmmProtocol, offAmmCreator, offLocked, cAmmLp,
-      cAmmProtocol, layoutVersion, phaseAmm, kindOpen]
+      cAmmProtocol, layoutVersion, phaseAmm, kindOpen, offConfig]
 
 
 /-- The same, and only memory and the stack pointer changed: the CPI handler, the clock, the epoch and the logs

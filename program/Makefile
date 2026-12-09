@@ -2,6 +2,8 @@
 # make test     run it in LiteSVM (Agave's runtime): tests/src/bin/launchpad.rs, then lean-amm's own
 #               tests (tests/src/main.rs) on lean-amm's unchanged program, build/lean_amm.so
 # make proofs   what each theorem of LeanAmm.Math rests on
+# make audit    the checks behind PROOFS.md (scripts/audit.sh)
+# make witness  record witness/<name>.bin from the tests, for LaunchpadProofs/WitnessRuns.lean
 # make refine IMAGE=<leanClient>/build/image   the compiled program against its Lean source, on every input
 #               the tests give it and on mutations of them: same exit, same bytes left (scripts/refine.sh). The
 #               source runs under Agave's runtime rules (RefineRuntime.lean); REFINE=refine for lean-svm's alone
@@ -37,6 +39,12 @@ test: build/launchpad.so build/lean_amm.so
 
 audit:
 	bash scripts/audit.sh
+
+# witness/<name>.bin: each instruction's first successful run in the tests, recorded for
+# LaunchpadProofs/WitnessRuns.lean (the loader's input, the clock, the program's accounts after)
+witness: build/launchpad.so
+	rm -rf witness && mkdir witness
+	LAUNCHPAD_DUMP=$(CURDIR)/witness cargo run --release --manifest-path tests/Cargo.toml --bin launchpad
 
 proofs:
 	$(LAKE) build LaunchpadProofs
@@ -104,4 +112,4 @@ spec-check: refine-ex
 	RUNNER=spec-image scripts/refine-ex.sh build/lsvm/mutated $(IMAGE)
 	REFINE=spec-image scripts/refine.sh build/refine/cases $(IMAGE)
 
-.PHONY: test audit proofs refine refine-ex onchain built-words verify-image web proven autoproof spec-check
+.PHONY: test audit witness proofs refine refine-ex onchain built-words verify-image web proven autoproof spec-check

@@ -6,7 +6,8 @@ import LaunchpadProofs.Admin
 
 `claim_ok`: a successful Claim was signed by the creator the pool records, paid to a wSOL account the creator
 owns, from the pool's SOL vault, of exactly what the pool owed the creator (more than 0); the ledger is now 0,
-the pool's and Config's running totals of creator payouts rose by it, and no other byte above the stack
+the pool's and Config's running totals of creator payouts rose by it (each stopping at `2^64 - 1`), Config is the
+one the pool recorded, and no other byte above the stack
 changed except what the token program's transfer may change (`MayAt`: if the vault is native, the two
 accounts' lamports moved by the same amount, and the theorem says so; the vault's delegate fields). The pool's
 authority, which the vault belongs to, is the address `["auth", pool, bump]` derives unless it signed (`signer`). Assumed: SPL Token's
@@ -47,6 +48,8 @@ structure ClaimDone (s s' : SvmState) (progId creator pool auth mint vb dest tp 
   vaultRec : key s (pool + 88 + 112) = key s (vb + 8)
   /-- The signer is the creator the pool records, and the destination is a wSOL account the creator owns. -/
   creatorRec : key s (pool + 88 + 280) = key s (creator + 8)
+  /-- Config is the one the pool recorded at its launch or opening. -/
+  configRec : key s (pool + 88 + 400) = key s (cfg + 8)
   destWsol : WsolAccount s dest
   destOwner : key s (dest + 88 + 32) = key s (creator + 8)
   owed : 0 < s.readU64 (pool + 88 + 336)
@@ -62,10 +65,8 @@ structure ClaimDone (s s' : SvmState) (progId creator pool auth mint vb dest tp 
     (s'.readU64 (vb + 72)).toNat + (s.readU64 (pool + 88 + 336)).toNat = (s.readU64 (vb + 72)).toNat ∧
     (s'.readU64 (dest + 72)).toNat = (s.readU64 (dest + 72)).toNat + (s.readU64 (pool + 88 + 336)).toNat
   owedNow : s'.readU64 (pool + 88 + 336) = 0
-  poolPaid : (s'.readU64 (pool + 88 + 376)).toNat =
-    (s.readU64 (pool + 88 + 376)).toNat + (s.readU64 (pool + 88 + 336)).toNat
-  cfgPaid : (s'.readU64 (cfg + 88 + 344)).toNat =
-    (s.readU64 (cfg + 88 + 344)).toNat + (s.readU64 (pool + 88 + 336)).toNat
+  poolPaid : s'.readU64 (pool + 88 + 376) = satAdd (s.readU64 (pool + 88 + 376)) (s.readU64 (pool + 88 + 336))
+  cfgPaid : s'.readU64 (cfg + 88 + 344) = satAdd (s.readU64 (cfg + 88 + 344)) (s.readU64 (pool + 88 + 336))
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat → ¬ MayAt s.mem vb dest x →
     Outside x (pool + 88 + 336) → Outside x (pool + 88 + 376) → Outside x (cfg + 88 + 344) → s'.mem x = s.mem x
   signer : ∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
@@ -83,26 +84,25 @@ theorem claimTail_ok {d c O : UInt64} {t s' : SvmState} {u : Unit}
     (hc : c.toNat + 400 < 2 ^ 64)
     (h : (do
       storeU64 d 336 0
-      addAt d offCreatorPaid O
-      addAt c cCreatorPaid O
+      addStat d offCreatorPaid O
+      addStat c cCreatorPaid O
       log64 5 O 0 0 0 : SolanaM Unit) t = .ok u s') :
     s'.readU64 (d + 336) = 0 ∧
-    (s'.readU64 (d + 376)).toNat = (t.readU64 (d + 376)).toNat + O.toNat ∧
-    (s'.readU64 (c + 344)).toNat = (t.readU64 (c + 344)).toNat + O.toNat ∧
+    s'.readU64 (d + 376) = satAdd (t.readU64 (d + 376)) O ∧
+    s'.readU64 (c + 344) = satAdd (t.readU64 (c + 344)) O ∧
     (∀ x, Outside x (d + 336) → Outside x (d + 376) → Outside x (c + 344) → s'.mem x = t.mem x) ∧
     s'.stackSp = t.stackSp := by
   unfold storeU64 at h
   obtain ⟨_, t1, h1, h⟩ := bind_ok h; simp only [store64_run, SvmStep.ok.injEq] at h1; obtain ⟨-, rfl⟩ := h1
-  obtain ⟨_, t3, h3, h⟩ := bind_ok h; obtain ⟨o3, rfl⟩ := addAt_ok h3
-  obtain ⟨_, t5, h5, h⟩ := bind_ok h; obtain ⟨o5, rfl⟩ := addAt_ok h5
+  simp only [addStat_bind] at h
   unfold log64 at h; simp only [log64_run, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h
   simp only [offCreatorOwed, offCreatorPaid, cCreatorPaid] at *
   have a1 : (d + 336).toNat = d.toNat + 336 := by addr_lin
   have a3 : (d + 376).toNat = d.toNat + 376 := by addr_lin
   have a5 : (c + 344).toNat = c.toNat + 344 := by addr_lin
   simp only [logs_readU64, logs_mem, logs_stackSp, logs_cpiHandler]
-  simp (disch := first | omega | assumption) only [rd_same, rd_apart, mem_apart] at o3 o5 ⊢
-  refine ⟨trivial, by rw [UInt64.toNat_add]; omega, by rw [UInt64.toNat_add]; omega, fun x h1 h2 h3 => ?_, rfl⟩
+  simp (disch := first | omega | assumption) only [rd_same, rd_apart, mem_apart]
+  refine ⟨trivial, trivial, trivial, fun x h1 h2 h3 => ?_, rfl⟩
   simp (disch := first | omega | assumption) only [mem_apart]
 
 theorem claim_ok {progId creator pool auth mint vb dest tp cfg : Ptr} {s s' : SvmState} {u : Unit}
@@ -115,14 +115,14 @@ theorem claim_ok {progId creator pool auth mint vb dest tp cfg : Ptr} {s s' : Sv
     (h : claim creator progId s = .ok u s') : ClaimDone s s' progId creator pool auth mint vb dest tp cfg := by
   have h0 := h
   unfold claim nextDistinct AccountView.requireNonDup Launchpad.checkPool checkConfig requireRecorded
-    checkTokenProg checkWsolAccount isWsol keyIs AccountView.isWritable AccountView.isSigner AccountView.ownerPtr
+    requireConfigOf checkTokenProg checkWsolAccount isWsol keyIs AccountView.isWritable AccountView.isSigner AccountView.ownerPtr
     AccountView.dataLen AccountView.dataPtr AccountView.keyPtr loadU64 loadU8 at h
   run_simp at h
   simp only [w1, w2, w3, w4, w5, w6, w7, ite_err_ok, ABI.nonDupMarker, Launchpad.offMagic, cMagic,
     Launchpad.offAuth, Launchpad.offMintB, Launchpad.offVaultB, offCreator, offCreatorOwed, Launchpad.offBump,
-    UInt64.add_zero, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+    UInt64.add_zero, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, offConfig] at h
   obtain ⟨n0, n1, n2, n3, n4, n5, n6, n7, sg, pw, po, pl, pm, cw, co, cl, cm, ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩, ra, rm, rv,
-    rc, ⟨⟨⟨q0, q1⟩, q2⟩, q3⟩, dl, ⟨⟨⟨m0, m1⟩, m2⟩, m3⟩, di, dow, hown, h⟩ := h
+    rc, rg, ⟨⟨⟨q0, q1⟩, q2⟩, q3⟩, dl, ⟨⟨⟨m0, m1⟩, m2⟩, m3⟩, di, dow, hown, h⟩ := h
   simp only [beq_iff_eq] at k0 k1 k2 k3 q0 q1 q2 q3 m0 m1 m2 m3
   have hkey : key s (tp + 8) = tokenProgramKey := by simp only [key, tokenProgramKey, k0, k1, k2, k3]
   have hw : WsolAccount s dest :=
@@ -162,7 +162,7 @@ theorem claim_ok {progId creator pool auth mint vb dest tp cfg : Ptr} {s s' : Sv
       exact tf _ (outside_of (by lin) (by lin)) (outside_of (by lin) (by lin)) (outside_of (by lin) (by lin))
   obtain ⟨-, -, -, x1s, x1d, x1n, -, x1f⟩ := X1
   subst hO
-  refine ⟨nd, sg, ⟨⟨po, pl, pm⟩, pw⟩, cw, ⟨co, cl, cm⟩, hkey, ra, rm, rv, rc, hw, dow, hown, C1, ?_, ?_,
+  refine ⟨nd, sg, ⟨⟨po, pl, pm⟩, pw⟩, cw, ⟨co, cl, cm⟩, hkey, ra, rm, rv, rc, rg, hw, dow, hown, C1, ?_, ?_,
     fun hn => ?_, e1, ?_, ?_, ?_, ?_, Logs.ends' (logs_claim _ _) h0 hl, ⟨by rw [e7]; omega, by rw [e7]; omega⟩⟩
   · rw [rdT _ (Or.inl rfl)]; exact x1s
   · rw [rdT _ (Or.inr (Or.inl rfl))]; exact x1d

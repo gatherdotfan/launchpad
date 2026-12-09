@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Mechanical checks behind PROOFS.md's claims. Exits non-zero on any failure.
-#  1. The proofs build (the kernel checks every theorem).
-#  2. No escape hatch in the launchpad's proof sources: sorry, admit, axiom, native_decide,
-#     implemented_by, extern, unsafe, partial def, opaque.
+#  1. The proofs build (the kernel checks every theorem), and every instruction runs successfully under the
+#     witness handler on the inputs in witness/ (LaunchpadProofs/WitnessRuns.lean, re-run here).
+#  2. No escape hatch in the launchpad's proof sources, nor in the program source the proofs unfold and lean-svm
+#     compiles (Launchpad/Program.lean and the LeanAmm helpers it reuses): sorry, admit, axiom, native_decide,
+#     implemented_by, extern, unsafe, partial def, opaque. Comments are stripped first, so a word in prose
+#     does not count, and nothing in code is missed.
 #  3. Every theorem in the LaunchpadProofs and Launchpad namespaces, found by walking the environment
 #     (scripts/AxiomsAll.lean), rests on propext, Classical.choice and Quot.sound only.
 #  4. The same of the main theorems scripts/Axioms.lean prints for a reader. (lean-amm's own
@@ -15,14 +18,48 @@ LAKE=${LAKE:-lake}
 echo "== build"
 $LAKE build LaunchpadProofs
 
+echo "== the witness handler's runs (re-run: the build caches them)"
+$LAKE env lean LaunchpadProofs/WitnessRuns.lean
+
 echo "== escape hatches"
-SRC="LaunchpadProofs Launchpad/Verify.lean"
-if grep -rnwE 'sorry|admit|axiom|native_decide|implemented_by|extern|unsafe|opaque' $SRC \
-    | grep -vE '^\S+:[0-9]+:\s*(--|/-|\*)' | grep -v 'axioms only' ; then
-  echo "FAIL: escape hatch found above"; exit 1
-fi
-if grep -rnE '^\s*partial\s+def' $SRC; then echo "FAIL: partial def"; exit 1; fi
-echo "none"
+python3 - LaunchpadProofs Launchpad/Verify.lean Launchpad/Program.lean LeanAmm/Program.lean LeanAmm/Math.lean <<'PY'
+import os, re, sys
+files = []
+for a in sys.argv[1:]:
+    if os.path.isdir(a):
+        files += [os.path.join(r, f) for r, _, fs in os.walk(a) for f in fs if f.endswith(".lean")]
+    else:
+        files.append(a)
+def strip(src):
+    out, i, depth, n = [], 0, 0, len(src)
+    while i < n:
+        if src.startswith("/-", i):
+            depth += 1; i += 2; continue
+        if depth and src.startswith("-/", i):
+            depth -= 1; i += 2; continue
+        if depth:
+            out.append("\n" if src[i] == "\n" else " "); i += 1; continue
+        if src.startswith("--", i):
+            while i < n and src[i] != "\n": i += 1
+            continue
+        if src[i] == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            out.append(" " * (j + 1 - i)); i = j + 1; continue
+        out.append(src[i]); i += 1
+    return "".join(out)
+bad = re.compile(r"\b(sorry|admit|axiom|native_decide|implemented_by|extern|unsafe|opaque)\b|^\s*partial\s+def\b", re.M)
+found = 0
+for f in sorted(files):
+    code = strip(open(f).read())
+    for k, line in enumerate(code.split("\n"), 1):
+        if bad.search(line):
+            print(f"{f}:{k}: {line.strip()}"); found += 1
+if found:
+    print("FAIL: escape hatch found above"); sys.exit(1)
+print(f"none, in {len(files)} files")
+PY
 
 echo "== axioms, every theorem"
 $LAKE env lean scripts/AxiomsAll.lean

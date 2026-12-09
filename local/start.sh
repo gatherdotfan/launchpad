@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Starts a local validator with the launchpad program and sets the protocol up on it (local/bootstrap.mjs):
 # a LEAN stand-in, Config, the LEAN/SOL pool, test wallets. Everything it makes (ledger, keys, config) is in
-# local/.state/, which git ignores. The ledger keeps its whole history (the default prunes it, and the
-# backend indexes trades from it). `bash local/stop.sh` stops it; RESET=0 keeps the old ledger.
+# local/.state/, which git ignores. The ledger is capped at Solana's minimum (50M shreds): run the validator only
+# while you need it, and stop it after. `bash local/stop.sh` stops it; RESET=0 keeps the old ledger.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 STATE=local/.state
@@ -29,7 +29,7 @@ RESET_FLAG=--reset
 echo "starting solana-test-validator: program $PROGRAM, upgrade authority $ADMIN"
 nohup solana-test-validator $RESET_FLAG --quiet --ledger "$STATE/ledger" \
   --upgradeable-program "$PROGRAM" program/build/launchpad.so "$ADMIN" \
-  --limit-ledger-size 500000000 --slots-per-epoch 432000 > "$STATE/validator.log" 2>&1 &
+  --limit-ledger-size 50000000 --slots-per-epoch 432000 > "$STATE/validator.log" 2>&1 &
 echo $! > "$STATE/validator.pid"
 
 for i in $(seq 1 60); do

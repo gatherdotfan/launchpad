@@ -6,10 +6,11 @@ import LaunchpadProofs.TokenSpec
 # Sweep, whole (Layer 2)
 
 `sweep_ok`: a successful Sweep was given a pool of this program's, the authority, wSOL mint and SOL vault the
-pool recorded, Config, and the buyback vault and treasury Config records, and SPL Token; at least one of the
+pool recorded, the Config the pool recorded (its own, from its launch or opening), and the buyback vault and
+treasury that Config records, and SPL Token; at least one of the
 pool's buyback and treasury ledgers was owed; and exactly those amounts left the pool's SOL vault, the buyback
 share to the buyback vault and the treasury share to the treasury. The two ledgers are now 0, the pool's and
-Config's running totals rose by the amounts, and no other byte above the stack changed. The pool's
+Config's running totals rose by the amounts (each stopping at `2^64 - 1`, `satAdd`), and no other byte above the stack changed. The pool's
 authority, the vault's, unless it signed itself, is the address `["auth", pool, bump]`
 derives with the program's id.
 
@@ -93,33 +94,30 @@ theorem mem_apart {s : SvmState} {a x v : UInt64} (h : Outside x a) (ha : a.toNa
     (s.writeU64 a v).mem x = s.mem x :=
   mem_writeU64_outside s a x v (by addr_lin) h
 
-/-- The tail of a Sweep: the two ledgers cleared, the four running totals raised (none overflowing), the
+/-- The tail of a Sweep: the two ledgers cleared, the four running totals raised (`satAdd`), the
 event; nothing else. The pool's data at `d`, Config's at `c`, the pool's record wholly below Config's. -/
 theorem sweepTail_ok {d c B T : UInt64} {t s' : SvmState} {u : Unit}
     (hdc : d.toNat + 400 ≤ c.toNat) (hc : c.toNat + 400 < 2 ^ 64)
     (h : (do
       storeU64 d 344 0
       storeU64 d 352 0
-      addAt d offToBuyback B
-      addAt d offToTreasury T
-      addAt c cBuybackSwept B
-      addAt c cTreasurySwept T
+      addStat d offToBuyback B
+      addStat d offToTreasury T
+      addStat c cBuybackSwept B
+      addStat c cTreasurySwept T
       log64 4 B T 0 0 : SolanaM Unit) t = .ok u s') :
     s'.readU64 (d + 344) = 0 ∧ s'.readU64 (d + 352) = 0 ∧
-    (s'.readU64 (d + 384)).toNat = (t.readU64 (d + 384)).toNat + B.toNat ∧
-    (s'.readU64 (d + 392)).toNat = (t.readU64 (d + 392)).toNat + T.toNat ∧
-    (s'.readU64 (c + 368)).toNat = (t.readU64 (c + 368)).toNat + B.toNat ∧
-    (s'.readU64 (c + 336)).toNat = (t.readU64 (c + 336)).toNat + T.toNat ∧
+    s'.readU64 (d + 384) = satAdd (t.readU64 (d + 384)) B ∧
+    s'.readU64 (d + 392) = satAdd (t.readU64 (d + 392)) T ∧
+    s'.readU64 (c + 368) = satAdd (t.readU64 (c + 368)) B ∧
+    s'.readU64 (c + 336) = satAdd (t.readU64 (c + 336)) T ∧
     s'.stackSp = t.stackSp ∧ s'.cpiHandler = t.cpiHandler ∧
     ∀ x, Outside x (d + 344) → Outside x (d + 352) → Outside x (d + 384) → Outside x (d + 392) →
       Outside x (c + 368) → Outside x (c + 336) → s'.mem x = t.mem x := by
   unfold storeU64 at h
   obtain ⟨_, t1, h1, h⟩ := bind_ok h; simp only [store64_run, SvmStep.ok.injEq] at h1; obtain ⟨-, rfl⟩ := h1
   obtain ⟨_, t2, h2, h⟩ := bind_ok h; simp only [store64_run, SvmStep.ok.injEq] at h2; obtain ⟨-, rfl⟩ := h2
-  obtain ⟨_, t3, h3, h⟩ := bind_ok h; obtain ⟨o3, rfl⟩ := addAt_ok h3
-  obtain ⟨_, t4, h4, h⟩ := bind_ok h; obtain ⟨o4, rfl⟩ := addAt_ok h4
-  obtain ⟨_, t5, h5, h⟩ := bind_ok h; obtain ⟨o5, rfl⟩ := addAt_ok h5
-  obtain ⟨_, t6, h6, h⟩ := bind_ok h; obtain ⟨o6, rfl⟩ := addAt_ok h6
+  simp only [addStat_bind] at h
   unfold log64 at h; simp only [log64_run, SvmStep.ok.injEq] at h; obtain ⟨-, rfl⟩ := h
   simp only [offToBuyback, offToTreasury, cBuybackSwept, cTreasurySwept] at *
   have hd := hdc
@@ -132,9 +130,8 @@ theorem sweepTail_ok {d c B T : UInt64} {t s' : SvmState} {u : Unit}
   have a6 : (c + 336).toNat = c.toNat + 336 := by addr_lin
   simp only [logs_readU64, logs_mem, logs_stackSp, logs_cpiHandler]
   simp (disch := first | omega | assumption) only [rd_same, rd_apart, mem_apart, stackSp_writeU64,
-    cpiHandler_writeU64] at o3 o4 o5 o6 ⊢
-  refine ⟨trivial, trivial, by rw [UInt64.toNat_add]; omega, by rw [UInt64.toNat_add]; omega,
-    by rw [UInt64.toNat_add]; omega, by rw [UInt64.toNat_add]; omega, trivial, trivial,
+    cpiHandler_writeU64]
+  refine ⟨trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial,
     fun x h1 h2 h3 h4 h5 h6 => ?_⟩
   simp (disch := first | omega | assumption) only [mem_apart]
 
@@ -150,6 +147,8 @@ structure SweepDone (s s' : SvmState) (progId pool auth mint vb cfg bv tr tp : P
   authRec : key s (pool + 88 + 176) = key s (auth + 8)
   mintRec : key s (pool + 88 + 48) = key s (mint + 8)
   vaultRec : key s (pool + 88 + 112) = key s (vb + 8)
+  /-- Config is the one the pool recorded at its launch or opening. -/
+  configRec : key s (pool + 88 + 400) = key s (cfg + 8)
   buybackRec : key s (cfg + 88 + 176) = key s (bv + 8)
   treasuryRec : key s (cfg + 88 + 80) = key s (tr + 8)
   /-- Something was owed. -/
@@ -171,17 +170,14 @@ structure SweepDone (s s' : SvmState) (progId pool auth mint vb cfg bv tr tp : P
       (s.readU64 (vb + 72)).toNat ∧
     (s'.readU64 (bv + 72)).toNat = (s.readU64 (bv + 72)).toNat + (s.readU64 (pool + 88 + 344)).toNat ∧
     (s'.readU64 (tr + 72)).toNat = (s.readU64 (tr + 72)).toNat + (s.readU64 (pool + 88 + 352)).toNat
-  /-- The ledgers are cleared and the running totals raised by the amounts. -/
+  /-- The ledgers are cleared and the running totals raised by the amounts (statistics: each stops at
+  `2^64 - 1`). -/
   buybackOwed : s'.readU64 (pool + 88 + 344) = 0
   treasuryOwed : s'.readU64 (pool + 88 + 352) = 0
-  poolToBuyback : (s'.readU64 (pool + 88 + 384)).toNat =
-    (s.readU64 (pool + 88 + 384)).toNat + (s.readU64 (pool + 88 + 344)).toNat
-  poolToTreasury : (s'.readU64 (pool + 88 + 392)).toNat =
-    (s.readU64 (pool + 88 + 392)).toNat + (s.readU64 (pool + 88 + 352)).toNat
-  cfgBuyback : (s'.readU64 (cfg + 88 + 368)).toNat =
-    (s.readU64 (cfg + 88 + 368)).toNat + (s.readU64 (pool + 88 + 344)).toNat
-  cfgTreasury : (s'.readU64 (cfg + 88 + 336)).toNat =
-    (s.readU64 (cfg + 88 + 336)).toNat + (s.readU64 (pool + 88 + 352)).toNat
+  poolToBuyback : s'.readU64 (pool + 88 + 384) = satAdd (s.readU64 (pool + 88 + 384)) (s.readU64 (pool + 88 + 344))
+  poolToTreasury : s'.readU64 (pool + 88 + 392) = satAdd (s.readU64 (pool + 88 + 392)) (s.readU64 (pool + 88 + 352))
+  cfgBuyback : s'.readU64 (cfg + 88 + 368) = satAdd (s.readU64 (cfg + 88 + 368)) (s.readU64 (pool + 88 + 344))
+  cfgTreasury : s'.readU64 (cfg + 88 + 336) = satAdd (s.readU64 (cfg + 88 + 336)) (s.readU64 (pool + 88 + 352))
   /-- Nothing else above the stack changed: no byte outside what the two transfers may change (`MayAt`) and the
   six record words. -/
   frame : ∀ x : UInt64, s.stackSp.toNat ≤ x.toNat →
@@ -209,14 +205,14 @@ theorem sweep_ok {progId pool auth mint vb cfg bv tr tp : Ptr} {s s' : SvmState}
     (h : sweep pool progId s = .ok u s') : SweepDone s s' progId pool auth mint vb cfg bv tr tp := by
   have h0 := h
   unfold sweep nextDistinct AccountView.requireNonDup Launchpad.checkPool checkConfig requireRecorded
-    requireInConfig checkTokenProg AccountView.isWritable AccountView.ownerPtr AccountView.dataLen
+    requireConfigOf requireInConfig checkTokenProg AccountView.isWritable AccountView.ownerPtr AccountView.dataLen
     AccountView.dataPtr AccountView.keyPtr loadU64 loadU8 at h
   run_simp at h
   simp only [w1, w2, w3, w4, w5, w6, w7, ite_err_ok, ABI.nonDupMarker, Launchpad.offMagic, cMagic,
     Launchpad.offAuth, Launchpad.offMintB, Launchpad.offVaultB, cBuybackVault, cTreasury, offBuybackOwed,
-    offTreasuryOwed, Launchpad.offBump, UInt64.add_zero, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
-    at h
-  obtain ⟨n0, n1, n2, n3, n4, n5, n6, n7, pw, po, pl, pm, cw, co, cl, cm, ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩, ra, rm, rv, rb, rt,
+    offTreasuryOwed, Launchpad.offBump, UInt64.add_zero, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    offConfig] at h
+  obtain ⟨n0, n1, n2, n3, n4, n5, n6, n7, pw, po, pl, pm, cw, co, cl, cm, ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩, ra, rm, rv, rc, rb, rt,
     hown, h⟩ := h
   have hkey : key s (tp + 8) = tokenProgramKey := by
     simp only [beq_iff_eq] at k0 k1 k2 k3; simp only [key, tokenProgramKey, k0, k1, k2, k3]
@@ -265,10 +261,10 @@ theorem sweep_ok {progId pool auth mint vb cfg bv tr tp : Ptr} {s s' : SvmState}
       (do
         storeU64 (pool + 88) 344 0
         storeU64 (pool + 88) 352 0
-        addAt (pool + 88) offToBuyback B
-        addAt (pool + 88) offToTreasury T
-        addAt (cfg + 88) cBuybackSwept B
-        addAt (cfg + 88) cTreasurySwept T
+        addStat (pool + 88) offToBuyback B
+        addStat (pool + 88) offToTreasury T
+        addStat (cfg + 88) cBuybackSwept B
+        addStat (cfg + 88) cTreasurySwept T
         log64 4 B T 0 0 : SolanaM Unit) t2 = .ok u s' ∧
       (∀ (cs : ByteArray → Prop) (pid : ByteArray), AgaveSigners s.cpiHandler cs pid →
         ¬ cs (bytesAt s.mem (auth + 8) 32) →
@@ -342,7 +338,7 @@ theorem sweep_ok {progId pool auth mint vb cfg bv tr tp : Ptr} {s s' : SvmState}
   have bvl : t2.readU64 (bv + 72) = t1.readU64 (bv + 72) := rdX2 _ (by lin) (by lin) (by clr)
   have trl : t1.readU64 (tr + 72) = s.readU64 (tr + 72) := rdX1 _ (by lin) (by lin) (by clr)
   subst hB hTr
-  refine ⟨nd, ⟨⟨po, pl, pm⟩, pw⟩, cw, ⟨co, cl, cm⟩, hkey, ra, rm, rv, rb, rt, hown, CB, fun hp => ?_, ?_, ?_, ?_,
+  refine ⟨nd, ⟨⟨po, pl, pm⟩, pw⟩, cw, ⟨co, cl, cm⟩, hkey, ra, rm, rv, rc, rb, rt, hown, CB, fun hp => ?_, ?_, ?_, ?_,
     fun hn => ?_, e1, e2, ?_, ?_, ?_, ?_, ?_, ?_, Logs.ends' (logs_sweep _ _) h0 hl,
     ⟨by rw [e7]; omega, by rw [e7]; omega⟩⟩
   · refine (CT hp).back (fun x hx => x1f x ?_ ?_) (by lin) (by lin) (by lin)

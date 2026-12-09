@@ -121,6 +121,8 @@ abbrev capAmmCreator : UInt16 := 10
 abbrev capGraduation : UInt64 := 500000000000
 abbrev minGraduation : UInt64 := 3000000
 abbrev capBuyback : UInt64 := 1000000000000
+/-- The longest the admin may make buybacks wait between calls: 7 days, in seconds. -/
+abbrev capBuybackInterval : UInt64 := 604800
 
 /-- Config offsets. -/
 abbrev cMagic : UInt64 := 0
@@ -154,6 +156,8 @@ abbrev cCreatorPaid : UInt64 := 344
 abbrev cLaunches : UInt64 := 352
 abbrev cGraduations : UInt64 := 360
 abbrev cBuybackSwept : UInt64 := 368
+/-- The least time between two buybacks, in seconds (the admin's, through UpdateParams). -/
+abbrev cBuybackInterval : UInt64 := 376
 
 /-- Pool offsets: lean-amm's first, then the launchpad's. -/
 abbrev offMagic  : UInt64 := 0
@@ -194,6 +198,8 @@ abbrev offFees : UInt64 := 368
 abbrev offCreatorPaid : UInt64 := 376
 abbrev offToBuyback : UInt64 := 384
 abbrev offToTreasury : UInt64 := 392
+/-- The Config the pool was launched or opened under: Sweep, Graduate and Claim take only that one. -/
+abbrev offConfig : UInt64 := 400
 
 -- The launchpad's own errors (custom program errors), as `Err.custom n`.
 namespace E
@@ -209,10 +215,12 @@ namespace E
   abbrev notSolPair : UInt64 := 10
   abbrev freezeAuthority : UInt64 := 11
   abbrev devBuyCap : UInt64 := 12
-  abbrev leanPoolSet : UInt64 := 13
+  abbrev leanPoolSet : UInt64 := 13  -- no longer raised: SetLeanPool may replace the pool
   abbrev nothingToDo : UInt64 := 14
   abbrev badString : UInt64 := 15
   abbrev badAccount : UInt64 := 16
+  abbrev tooSoon : UInt64 := 17
+  abbrev wrongConfig : UInt64 := 18
 end E
 
 /-! ## Pinned addresses -/
@@ -363,12 +371,23 @@ decreasing_by
 @[inline] def addAt (d off v : UInt64) : SolanaM Unit := do
   storeU64 d off (← checkedAdd64 (← loadU64 d off) v)
 
+/-- A statistic: `v` added to the word at `d + off`, stopping at `2^64 - 1` rather than failing, so that
+no count can ever block a trade. -/
+@[inline] def addStat (d off v : UInt64) : SolanaM Unit := do
+  let w ← loadU64 d off
+  let t := w + v
+  storeU64 d off (if t < w then 0xFFFFFFFFFFFFFFFF else t)
+
+/-- That `cfg` is the Config the pool recorded at its launch or opening. -/
+@[noinline] def requireConfigOf (pool cfg : AccountView) : SolanaM Unit := do
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr pool + offConfig) (AccountView.keyPtr cfg)) (Err.custom 18)
+
 /-- A fee's three shares into the pool's ledgers (they stay in its SOL vault until swept or claimed). -/
 @[noinline] def addLedgers (d fee creator buyback treasury : UInt64) : SolanaM Unit := do
   addAt d offCreatorOwed creator
   addAt d offBuybackOwed buyback
   addAt d offTreasuryOwed treasury
-  addAt d offFees fee
+  addStat d offFees fee
 
 /-! ## Calls to other programs
 
@@ -538,6 +557,7 @@ only once. -/
   storeU16 c cAmmCreator 5
   storeU64 c cGraduation 50000000000
   storeU64 c cMaxBuyback 250000000
+  storeU64 c cBuybackInterval 3600
 
 @[noinline] def initConfig (a0 : AccountView) (progId ixPtr : Ptr) (ixLen : UInt64) : SolanaM Unit := do
   SolanaM.require (ixLen >= 3) Err.invalidInstructionData
@@ -622,7 +642,7 @@ only once. -/
 /-- New parameters, each within its cap; they apply to pools launched or opened from now on (a pool
 keeps the fees it was created with), and to the buyback limit at once. -/
 @[noinline] def updateParams (a0 : AccountView) (progId ixPtr : Ptr) (ixLen : UInt64) : SolanaM Unit := do
-  SolanaM.require (ixLen >= 33) Err.invalidInstructionData
+  SolanaM.require (ixLen >= 41) Err.invalidInstructionData
   let cfg ← adminAccounts a0 progId
   let curveFee ← cappedU16 ixPtr 1 capCurveFee
   let curveCreator ← cappedU16 ixPtr 3 capCurveCreator
@@ -634,9 +654,11 @@ keeps the fees it was created with), and to the buyback limit at once. -/
   let ammCreator ← cappedU16 ixPtr 15 capAmmCreator
   let graduation ← loadU64 ixPtr 17
   let maxBuyback ← loadU64 ixPtr 25
+  let interval ← loadU64 ixPtr 33
   SolanaM.require (curveCreator <= curveFee) (Err.custom 3)
   SolanaM.require (graduation >= minGraduation && graduation <= capGraduation) (Err.custom 3)
   SolanaM.require (maxBuyback > 0 && maxBuyback <= capBuyback) (Err.custom 3)
+  SolanaM.require (interval <= capBuybackInterval) (Err.custom 3)
   let c := AccountView.dataPtr cfg
   storeU16 c cCurveFee curveFee
   storeU16 c cCurveCreator curveCreator
@@ -648,6 +670,7 @@ keeps the fees it was created with), and to the buyback limit at once. -/
   storeU16 c cAmmCreator ammCreator
   storeU64 c cGraduation graduation
   storeU64 c cMaxBuyback maxBuyback
+  storeU64 c cBuybackInterval interval
 
 /-- A new keeper (0), admin (1) or treasury (2, a wSOL token account). -/
 @[noinline] def setRole (a0 : AccountView) (progId ixPtr : Ptr) (ixLen : UInt64) : SolanaM Unit := do
@@ -661,6 +684,8 @@ keeps the fees it was created with), and to the buyback limit at once. -/
     SolanaM.require (!(← pubkeyEq (c + cLeanPool) (AccountView.keyPtr target))) Err.invalidArgument
     pubkeyCopy (c + cKeeper) (AccountView.keyPtr target)
   else if what == 1 then
+    -- the new admin signs: a key that cannot sign would lock the admin's instructions for good
+    SolanaM.require (← AccountView.isSigner target) Err.missingRequiredSignature
     pubkeyCopy (c + cAdmin) (AccountView.keyPtr target)
   else if what == 2 then
     checkWsolAccount target
@@ -670,15 +695,14 @@ keeps the fees it was created with), and to the buyback limit at once. -/
   else
     SolanaM.fail Err.invalidArgument
 
-/-- The LEAN/SOL pool buybacks swap in: an AMM pool of this program's, of LEAN against wSOL. Once. -/
+/-- The LEAN/SOL pool buybacks swap in: an AMM pool of this program's, of LEAN against wSOL. The admin may
+replace it (if the pool's liquidity leaves, or LEAN's market moves). -/
 @[noinline] def setLeanPool (a0 : AccountView) (progId : Ptr) : SolanaM Unit := do
   let cfg ← adminAccounts a0 progId
   let pool ← nextDistinct cfg
   checkPoolRead pool progId
   let c := AccountView.dataPtr cfg
   let d := AccountView.dataPtr pool
-  SolanaM.require ((← loadU64 c (cLeanPool)) == 0 && (← loadU64 c (cLeanPool + 8)) == 0 &&
-    (← loadU64 c (cLeanPool + 16)) == 0 && (← loadU64 c (cLeanPool + 24)) == 0) (Err.custom 13)
   SolanaM.require (← pubkeyEq (d + offMintA) (c + cLeanMint)) (Err.custom 9)
   SolanaM.require (← isWsol (d + offMintB)) (Err.custom 10)
   SolanaM.require ((← loadU8 d offPhase) == phaseAmm) (Err.custom 4)
@@ -709,7 +733,7 @@ metadata pointer to the mint itself, with no authority. -/
   SolanaM.require (← pubkeyEq (m + 202) (AccountView.keyPtr mint)) (Err.custom 9)
 
 /-- The pool's record, from Config's current parameters. -/
-@[noinline] def writeLaunchPool (d c : Ptr) (bump : UInt8) (mint wsolMint vaultA vaultB lpMint auth creator : AccountView)
+@[noinline] def writeLaunchPool (d c : Ptr) (bump : UInt8) (mint wsolMint vaultA vaultB lpMint auth creator cfg : AccountView)
     (slot : UInt64) : SolanaM Unit := do
   memset d 0 poolSize
   storeU64 d offMagic poolMagic
@@ -741,6 +765,7 @@ metadata pointer to the mint itself, with no authority. -/
   pubkeyCopy (d + offCreator) (AccountView.keyPtr creator)
   storeU64 d offLaunchSlot slot
   storeU64 d offGraduation g
+  pubkeyCopy (d + offConfig) (AccountView.keyPtr cfg)
 
 /-- The accounts of a curve trade (and a launch's creator buy). -/
 structure Trade where
@@ -776,7 +801,7 @@ surcharge, all of it protocol). Returns the tokens bought. -/
   storeU64 d offResA (resA - out)
   storeU64 d offResB (← checkedAdd64 resB net)
   addLedgers d fee creator buyback treasury
-  addAt d offVolume paid
+  addStat d offVolume paid
   if out == resA then
     storeU8 d offPhase phaseComplete
   log64 2 1 paid out fee
@@ -859,13 +884,16 @@ surcharge, all of it protocol). Returns the tokens bought. -/
   let slot ← currentSlot
   let c := AccountView.dataPtr cfg
   let d := AccountView.dataPtr pool
-  writeLaunchPool d c bump mint wsolMint vaultA vaultB lpMint auth creator slot
-  addAt c cLaunches 1
+  writeLaunchPool d c bump mint wsolMint vaultA vaultB lpMint auth creator cfg slot
+  addStat c cLaunches 1
   -- the creator's buy: no surcharge, at most the cap
   let devBuy ← loadU64 ixPtr 2
   let devMin ← loadU64 ixPtr 10
   let cap := supply / 10000 * (← loadU16 c cDevBuyCap).toUInt64
-  let bought ← if devBuy > 0 then
+  let bought ← if devBuy > 0 then do
+      -- the tokens go to a token account of the creator's own
+      SolanaM.require ((← AccountView.dataLen creatorA) >= 165) Err.invalidAccountData
+      SolanaM.require (← pubkeyEq (AccountView.dataPtr creatorA + 32) (AccountView.keyPtr creator)) (Err.custom 7)
       curveBuy ⟨creator, pool, auth, mint, wsolMint, vaultA, vaultB, creatorA, creatorB, tok22, tokenProg⟩ devBuy devMin 0
     else pure 0
   SolanaM.require (bought <= cap) (Err.custom 12)
@@ -913,7 +941,7 @@ surcharge, all of it protocol). Returns the tokens bought. -/
   storeU64 d offResA (← checkedAdd64 resA tokens)
   storeU64 d offResB (resB - gross)
   addLedgers d fee creator buyback treasury
-  addAt d offVolume gross
+  addStat d offVolume gross
   log64 2 0 gross tokens fee
 
 /-- A completed curve becomes an AMM pool: no tokens or SOL move. Its reserves are the SOL the curve
@@ -925,6 +953,7 @@ took in and the 20% kept back; its first shares, `⌊√(A·B)⌋`, are locked f
   checkPool pool progId
   SolanaM.require (← AccountView.isWritable cfg) Err.invalidAccountData
   checkConfig cfg progId
+  requireConfigOf pool cfg
   let d := AccountView.dataPtr pool
   SolanaM.require ((← loadU8 d offPhase) == phaseComplete) (Err.custom 4)
   let resB ← loadU64 d offResB
@@ -938,7 +967,7 @@ took in and the 20% kept back; its first shares, `⌊√(A·B)⌋`, are locked f
   storeU64 d offShares shares
   storeU64 d offLocked shares
   storeU8 d offPhase phaseAmm
-  addAt (AccountView.dataPtr cfg) cGraduations 1
+  addStat (AccountView.dataPtr cfg) cGraduations 1
   log64 3 ammTokens resB shares 0
 
 /-! ## The AMM -/
@@ -1001,6 +1030,7 @@ took in and the 20% kept back; its first shares, `⌊√(A·B)⌋`, are locked f
   storeU16 d offAmmProtocol (← loadU16 c cAmmProtocol)
   storeU16 d offAmmCreator 0
   storeU64 d offLocked locked
+  pubkeyCopy (d + offConfig) (AccountView.keyPtr cfg)
 
 @[noinline] def liquidityAccounts (a0 : AccountView) (progId : Ptr) : SolanaM LeanAmm.Liquidity := do
   let user := a0
@@ -1145,7 +1175,7 @@ creator fees are taken from the SOL leg, before it goes in (a buy) or after it c
     storeU64 d offResA newA
     storeU64 d offResB newB
     addLedgers d fee creator buyback treasury
-    addAt d offVolume amountIn
+    addStat d offVolume amountIn
     log64 2 1 amountIn out fee
   else
     -- SOL out: swapped, then the fee from what comes out
@@ -1159,7 +1189,7 @@ creator fees are taken from the SOL leg, before it goes in (a buy) or after it c
     storeU64 d offResA newA
     storeU64 d offResB newB
     addLedgers d fee creator buyback treasury
-    addAt d offVolume gross
+    addStat d offVolume gross
     log64 2 0 gross amountIn fee
 
 /-! ## Where fees go -/
@@ -1183,6 +1213,7 @@ may call it; it can send them nowhere else. -/
   requireRecorded pool auth offAuth
   requireRecorded pool wsolMint offMintB
   requireRecorded pool vaultB offVaultB
+  requireConfigOf pool cfg
   requireInConfig cfg buybackVault cBuybackVault
   requireInConfig cfg treasury cTreasury
   let d := AccountView.dataPtr pool
@@ -1198,10 +1229,10 @@ may call it; it can send them nowhere else. -/
     tokenTransferCheckedSigned tokenProg vaultB wsolMint treasury auth toTreasury wsolDecimals tagAuth poolKey bump
   storeU64 d offBuybackOwed 0
   storeU64 d offTreasuryOwed 0
-  addAt d offToBuyback toBuyback
-  addAt d offToTreasury toTreasury
-  addAt c cBuybackSwept toBuyback
-  addAt c cTreasurySwept toTreasury
+  addStat d offToBuyback toBuyback
+  addStat d offToTreasury toTreasury
+  addStat c cBuybackSwept toBuyback
+  addStat c cTreasurySwept toTreasury
   log64 4 toBuyback toTreasury 0 0
 
 /-- Everything a pool owes its creator, to a wSOL account of the creator's, signed by the creator. -/
@@ -1224,6 +1255,7 @@ may call it; it can send them nowhere else. -/
   requireRecorded pool wsolMint offMintB
   requireRecorded pool vaultB offVaultB
   requireRecorded pool creator offCreator
+  requireConfigOf pool cfg
   checkWsolAccount dest
   -- the destination is the creator's own
   SolanaM.require (← pubkeyEq (AccountView.dataPtr dest + 32) (AccountView.keyPtr creator)) (Err.custom 7)
@@ -1232,8 +1264,8 @@ may call it; it can send them nowhere else. -/
   SolanaM.require (owed > 0) (Err.custom 14)
   tokenTransferCheckedSigned tokenProg vaultB wsolMint dest auth owed wsolDecimals tagAuth (AccountView.keyPtr pool) (← loadU8 d offBump)
   storeU64 d offCreatorOwed 0
-  addAt d offCreatorPaid owed
-  addAt (AccountView.dataPtr cfg) cCreatorPaid owed
+  addStat d offCreatorPaid owed
+  addStat (AccountView.dataPtr cfg) cCreatorPaid owed
   log64 5 owed 0 0 0
 
 /-- Buys LEAN with the buyback vault's SOL in the LEAN pool (paying only its LP fee) and burns all of
@@ -1293,11 +1325,14 @@ it. Only the keeper may; it chooses when, how much (up to the cap) and the least
   burnSigned tok22 burn leanMint gauth leanOut leanDec cfgKey authBump
   storeU64 d offResA newA
   storeU64 d offResB newB
-  addAt d offVolume solIn
-  addAt c cSolSpent solIn
-  addAt c cLeanBurnt leanOut
-  addAt c cBuybacks 1
+  addStat d offVolume solIn
+  addStat c cSolSpent solIn
+  addStat c cLeanBurnt leanOut
+  addStat c cBuybacks 1
   let now ← currentTime
+  -- at least the admin's interval since the last buyback (none yet: any time)
+  let last ← loadU64 c cLastBuyback
+  SolanaM.require (last == 0 || (now >= last && now - last >= (← loadU64 c cBuybackInterval))) (Err.custom 17)
   storeU64 c cLastBuyback now
   log64 6 solIn leanOut now 0
 

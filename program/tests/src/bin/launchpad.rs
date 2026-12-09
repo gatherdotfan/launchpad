@@ -12,6 +12,7 @@
 use {
     litesvm::LiteSVM,
     solana_account::Account,
+    solana_clock::Clock,
     solana_address::{address, Address},
     solana_instruction::{account_meta::AccountMeta, Instruction},
     solana_keypair::Keypair,
@@ -135,13 +136,113 @@ impl Chain {
         svm.set_account(WSOL, Account { lamports: 1_461_600, data: m, owner: TOKEN, ..Default::default() }).unwrap();
         Chain { svm, payer, program }
     }
+    /// The loader's input for `ix` as the runtime serializes it for this program (aligned format: each account's
+    /// flags, key, owner, lamports, length, data, 10 KiB of room, padding to 8, rent epoch; then the data and the
+    /// program id), from the accounts as they are now.
+    fn input(&self, ix: &Instruction) -> Vec<u8> {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(&(ix.accounts.len() as u64).to_le_bytes());
+        for (i, m) in ix.accounts.iter().enumerate() {
+            if let Some(j) = ix.accounts[..i].iter().position(|x| x.pubkey == m.pubkey) {
+                b.push(j as u8);
+                b.extend_from_slice(&[0u8; 7]);
+                continue;
+            }
+            let a = self.svm.get_account(&m.pubkey).unwrap_or_default();
+            // the message's flags: the fee payer signs and is writable wherever it appears
+            let payer = m.pubkey == self.payer.pubkey();
+            let signer = payer || ix.accounts.iter().any(|x| x.pubkey == m.pubkey && x.is_signer);
+            let writable = payer || ix.accounts.iter().any(|x| x.pubkey == m.pubkey && x.is_writable);
+            b.extend_from_slice(&[0xff, signer as u8, writable as u8, a.executable as u8, 0, 0, 0, 0]);
+            b.extend_from_slice(m.pubkey.as_ref());
+            b.extend_from_slice(a.owner.as_ref());
+            b.extend_from_slice(&a.lamports.to_le_bytes());
+            b.extend_from_slice(&(a.data.len() as u64).to_le_bytes());
+            b.extend_from_slice(&a.data);
+            b.extend(std::iter::repeat(0u8).take(10240 + (8 - a.data.len() % 8) % 8));
+            b.extend_from_slice(&a.rent_epoch.to_le_bytes());
+        }
+        b.extend_from_slice(&(ix.data.len() as u64).to_le_bytes());
+        b.extend_from_slice(&ix.data);
+        b.extend_from_slice(self.program.as_ref());
+        b
+    }
+    /// With `LAUNCHPAD_DUMP=dir`, the first successful run of each instruction sent alone is written to
+    /// `dir/<name>.bin` for `LaunchpadProofs/Witness.lean`: the clock (time and slot), the input, and the data after the run of each
+    /// account the program owns (to compare with the source model's).
+    fn dump(&self, ix: &Instruction, input: &[u8], dir: &str) {
+        let op = ix.data.first().copied().unwrap_or(255);
+        let names = ["init-config", "update-params", "set-role", "set-lean-pool", "launch", "buy", "sell", "graduate",
+            "open-pool", "deposit", "withdraw", "swap", "sweep", "claim", "buyback"];
+        let mut name = names.get(op as usize).map(|x| x.to_string()).unwrap_or(format!("op{op}"));
+        if op == 4 { name += if ix.data[2..10].iter().any(|&x| x != 0) { "-with-buy" } else { "-no-buy" }; }
+        if op == 2 { name += &format!("-{}", ix.data[1]); }
+        let path = format!("{dir}/{name}.bin");
+        if std::path::Path::new(&path).exists() { return; }
+        let clock: Clock = self.svm.get_sysvar();
+        let mut f: Vec<u8> = Vec::new();
+        f.extend_from_slice(b"LPW2");
+        f.extend_from_slice(&(clock.unix_timestamp as u64).to_le_bytes());
+        f.extend_from_slice(&clock.slot.to_le_bytes());
+        // the input, sparse: runs of bytes with at least 64 zeros between them
+        f.extend_from_slice(&(input.len() as u64).to_le_bytes());
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < input.len() {
+            if input[i] == 0 { i += 1; continue; }
+            let st = i;
+            let mut end = i;
+            while i < input.len() && i < end + 64 { if input[i] != 0 { end = i + 1; } i += 1; }
+            runs.push((st, end));
+            i = end;
+        }
+        f.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+        for (st, end) in &runs {
+            f.extend_from_slice(&(*st as u64).to_le_bytes());
+            f.extend_from_slice(&((end - st) as u32).to_le_bytes());
+            f.extend_from_slice(&input[*st..*end]);
+        }
+        // the program's accounts after: where each one's data lies in the input, and its bytes
+        let mut post: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut off = 8usize;
+        for (k, m) in ix.accounts.iter().enumerate() {
+            if ix.accounts[..k].iter().any(|x| x.pubkey == m.pubkey) { off += 8; continue; }
+            let len = u64::from_le_bytes(input[off + 80..off + 88].try_into().unwrap()) as usize;
+            let after = self.svm.get_account(&m.pubkey).unwrap_or_default();
+            if after.owner == self.program { post.push(((off + 88) as u64, after.data.clone())); }
+            off += 88 + len + 10240 + (8 - len % 8) % 8 + 8;
+        }
+        f.extend_from_slice(&(post.len() as u32).to_le_bytes());
+        for (o, d) in &post {
+            f.extend_from_slice(&o.to_le_bytes());
+            f.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            f.extend_from_slice(d);
+        }
+        std::fs::write(&path, f).expect("cannot write the dump");
+    }
     fn send(&mut self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<u64, String> {
+        if let Ok(dir) = std::env::var("LAUNCHPAD_DUMP") {
+            // each of the program's instructions, run alone on a copy of the chain after the ones before it
+            for k in 0..ixs.len() {
+                if ixs[k].program_id != self.program { continue; }
+                let mut c2 = Chain { svm: self.svm.clone(), payer: self.payer.insecure_clone(), program: self.program };
+                if k > 0 && c2.send_(&ixs[..k], signers).is_err() { continue; }
+                let input = c2.input(&ixs[k]);
+                if c2.send_(&ixs[k..k + 1], signers).is_ok() { c2.dump(&ixs[k], &input, &dir); }
+            }
+        }
+        self.send_(ixs, signers)
+    }
+    fn send_(&mut self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<u64, String> {
         self.svm.expire_blockhash();
         let mut all: Vec<Instruction> = vec![cu_limit(1_400_000)];
         all.extend_from_slice(ixs);
         let msg = Message::new(&all, Some(&self.payer.pubkey()));
         let mut keys: Vec<&Keypair> = vec![&self.payer];
-        for s in signers { if s.pubkey() != self.payer.pubkey() { keys.push(s); } }
+        for s in signers {
+            let needed = ixs.iter().any(|ix| ix.accounts.iter().any(|m| m.is_signer && m.pubkey == s.pubkey()));
+            if s.pubkey() != self.payer.pubkey() && needed { keys.push(s); }
+        }
         let tx = Transaction::new(&keys, msg, self.svm.latest_blockhash());
         match self.svm.send_transaction(tx) {
             Ok(m) => Ok(m.compute_units_consumed),
@@ -270,10 +371,15 @@ fn init_config_ix(c: &Chain, p: &Proto, signer: &Address, cfg_bump: u8) -> Instr
 }
 
 fn params_ix(c: &Chain, p: &Proto, admin: &Address, bps: [u16; 8], graduation: u64, max_buyback: u64) -> Instruction {
+    params_interval_ix(c, p, admin, bps, graduation, max_buyback, 0)
+}
+
+fn params_interval_ix(c: &Chain, p: &Proto, admin: &Address, bps: [u16; 8], graduation: u64, max_buyback: u64, interval: u64) -> Instruction {
     let mut data = vec![1u8];
     for b in bps { data.extend_from_slice(&b.to_le_bytes()); }
     data.extend_from_slice(&graduation.to_le_bytes());
     data.extend_from_slice(&max_buyback.to_le_bytes());
+    data.extend_from_slice(&interval.to_le_bytes());
     Instruction { program_id: c.program, accounts: vec![AccountMeta::new_readonly(*admin, true), AccountMeta::new(p.config, false)], data }
 }
 
@@ -487,7 +593,7 @@ fn main() {
     let r = { let ix = init_config_ix(&c, &p, &p.admin.pubkey(), p.config_bump); c.send(&[transfer_ix(&p.admin.pubkey(), &p.config, rent), ix], &[&p.admin]) };
     t.check("InitConfig by the upgrade authority", r.is_ok(), format!("{r:?}"));
     t.check("Config: owned by the program, its defaults", c.svm.get_account(&p.config).map(|a| a.owner) == Some(c.program)
-        && c.u16_at(&p.config, 272) == 100 && c.u16_at(&p.config, 274) == 5 && c.u64_at(&p.config, 288) == 50 * SOL && c.u64_at(&p.config, 296) == SOL / 4, "");
+        && c.u16_at(&p.config, 272) == 100 && c.u16_at(&p.config, 274) == 5 && c.u64_at(&p.config, 288) == 50 * SOL && c.u64_at(&p.config, 296) == SOL / 4 && c.u64_at(&p.config, 376) == 3600, "");
     t.refused("InitConfig a second time", { let ix = init_config_ix(&c, &p, &p.admin.pubkey(), p.config_bump); c.send(&[ix], &[&p.admin]) });
     t.custom("UpdateParams by a non-admin", { let ix = params_ix(&c, &p, &stranger.pubkey(), [100, 5, 400, 25, 500, 25, 5, 5], 50 * SOL, SOL / 4); c.send(&[ix], &[&stranger]) }, 2);
     t.custom("UpdateParams above a cap (curve fee 201 bps)", { let ix = params_ix(&c, &p, &p.admin.pubkey(), [201, 5, 400, 25, 500, 25, 5, 5], 50 * SOL, SOL / 4); c.send(&[ix], &[&p.admin]) }, 3);
@@ -495,6 +601,7 @@ fn main() {
     t.custom("UpdateParams above a cap (graduation 501 SOL)", { let ix = params_ix(&c, &p, &p.admin.pubkey(), [100, 5, 400, 25, 500, 25, 5, 5], 501 * SOL, SOL / 4); c.send(&[ix], &[&p.admin]) }, 3);
     let r = { let ix = params_ix(&c, &p, &p.admin.pubkey(), [100, 5, 400, 25, 500, 25, 5, 5], 50 * SOL, SOL / 4); c.send(&[ix], &[&p.admin]) };
     t.check("UpdateParams within the caps", r.is_ok(), format!("{r:?}"));
+    t.custom("UpdateParams above a cap (buyback interval 7 days + 1 s)", { let ix = params_interval_ix(&c, &p, &p.admin.pubkey(), [100, 5, 400, 25, 500, 25, 5, 5], 50 * SOL, SOL / 4, 604_801); c.send(&[ix], &[&p.admin]) }, 3);
 
     // ---------------------------------------------------------------- the LEAN/SOL pool
     println!("The LEAN/SOL pool");
@@ -520,10 +627,20 @@ fn main() {
     let set_lean = |c: &mut Chain| c.send(&[Instruction { program_id: c.program, accounts: vec![AccountMeta::new_readonly(p.admin.pubkey(), true), AccountMeta::new(p.config, false), AccountMeta::new_readonly(lean_pool.key, false)], data: vec![3] }], &[&p.admin]);
     let r = set_lean(&mut c);
     t.check("SetLeanPool", r.is_ok() && c.data(&p.config)[144..176] == *lean_pool.key.as_ref(), format!("{r:?}"));
-    t.custom("SetLeanPool a second time", set_lean(&mut c), 13);
+    let r = set_lean(&mut c);
+    t.check("SetLeanPool again: the admin may replace the LEAN pool", r.is_ok(), format!("{r:?}"));
     let set_role = |c: &mut Chain, what: u8, target: &Address| c.send(&[Instruction { program_id: c.program, accounts: vec![AccountMeta::new_readonly(p.admin.pubkey(), true), AccountMeta::new(p.config, false), AccountMeta::new_readonly(*target, false)], data: vec![2, what] }], &[&p.admin]);
     t.refused("SetRole: the LEAN pool as keeper (BuybackAndBurn could never run)", set_role(&mut c, 0, &lean_pool.key));
     t.refused("SetRole: the buyback vault as treasury (Sweep could never run)", set_role(&mut c, 2, &p.buyback_vault));
+    t.refused("SetRole: an admin that does not sign", set_role(&mut c, 1, &stranger.pubkey()));
+    {
+        let next = Keypair::new();
+        let hand = |c: &mut Chain, from: &Keypair, to: &Keypair| c.send(&[Instruction { program_id: c.program, accounts: vec![AccountMeta::new_readonly(from.pubkey(), true), AccountMeta::new(p.config, false), AccountMeta::new_readonly(to.pubkey(), true)], data: vec![2, 1] }], &[from, to]);
+        let r = hand(&mut c, &p.admin, &next);
+        t.check("SetRole: a new admin, signing", r.is_ok() && c.data(&p.config)[16..48] == *next.pubkey().as_ref(), format!("{r:?}"));
+        let r = hand(&mut c, &next, &p.admin);
+        t.check("SetRole: and back", r.is_ok() && c.data(&p.config)[16..48] == *p.admin.pubkey().as_ref(), format!("{r:?}"));
+    }
 
     // ---------------------------------------------------------------- a launch
     println!("Launch");
@@ -554,9 +671,17 @@ fn main() {
         c.ata(TOKEN_2022, &fm, &creator.pubkey());
         t.custom("Launch of a mint with a freeze authority", { let ix = launch_ix(&c, &p, &bad, &creator.pubkey(), 0, 0, "Bad", "BAD", uri); c.send(&[ix], &[&creator, &bad_key]) }, 11);
     }
+    {
+        // the creator's buy goes only to a token account of the creator's
+        let elsewhere = c.ata(TOKEN_2022, &pool.mint, &stranger.pubkey());
+        let mut ix = launch_ix(&c, &p, &pool, &creator.pubkey(), dev_buy, 0, "Test Coin", "TEST", uri);
+        ix.accounts[12] = AccountMeta::new(elsewhere, false);
+        t.custom("a creator buy into someone else's token account", c.send(&[ix], &[&creator, &pool_key]), 7);
+    }
     let wsol_before = c.balance(&Chain::ata_of(&creator.pubkey(), &TOKEN, &WSOL));
     let r = { let ix = launch_ix(&c, &p, &pool, &creator.pubkey(), dev_buy, 0, "Test Coin", "TEST", uri); c.send(&[ix], &[&creator, &pool_key]) };
     t.check("Launch with a creator buy of 0.5 SOL", r.is_ok(), format!("{r:?}"));
+    t.check("the pool records its Config", c.data(&pool.key)[400..432] == *p.config.as_ref(), "");
     println!("       compute: {:?}", r);
     let m = c.data(&pool.mint);
     t.check("the supply is 1,000,000,000 tokens", c.supply(&pool.mint) == SUPPLY, c.supply(&pool.mint));
@@ -725,6 +850,30 @@ fn main() {
     println!("Sweep and claim");
     let (cr0, bb0, tr0) = ledgers(&c, &pool.key);
     let other = c.ata(TOKEN, &WSOL, &stranger.pubkey());
+    {
+        // a second Config, at another bump (only the upgrade authority can make one): a pool takes no
+        // Config but its own
+        let b2 = (0..p.config_bump).rev().find(|b| Address::create_program_address(&[b"config", &[*b]], &c.program).is_ok()).unwrap();
+        let config2 = Address::create_program_address(&[b"config", &[b2]], &c.program).unwrap();
+        let (gauth2, gauth2_bump) = Address::find_program_address(&[b"auth", config2.as_ref()], &c.program);
+        let buyback2 = c.ata(TOKEN, &WSOL, &gauth2);
+        let burn2 = c.ata(TOKEN_2022, &p.lean, &gauth2);
+        let mut ix = init_config_ix(&c, &p, &p.admin.pubkey(), b2);
+        ix.accounts[1] = AccountMeta::new(config2, false);
+        ix.accounts[4] = AccountMeta::new(gauth2, false);
+        ix.accounts[6] = AccountMeta::new_readonly(buyback2, false);
+        ix.accounts[8] = AccountMeta::new_readonly(burn2, false);
+        ix.accounts[9] = AccountMeta::new_readonly(other, false);
+        ix.data = vec![0, b2, gauth2_bump];
+        let r = c.send(&[transfer_ix(&p.admin.pubkey(), &config2, rent), ix], &[&p.admin]);
+        t.check("a second Config, by the upgrade authority, at another bump", r.is_ok(), format!("{r:?}"));
+        let mut ix = sweep_ix(&c, &p, &pool, &buyback2, &other);
+        ix.accounts[4] = AccountMeta::new(config2, false);
+        t.custom("a sweep of a pool through another Config", c.send(&[ix], &[]), 18);
+        let mut ix = claim_ix(&c, &p, &pool, &creator.pubkey(), &Chain::ata_of(&creator.pubkey(), &TOKEN, &WSOL));
+        ix.accounts[7] = AccountMeta::new(config2, false);
+        t.custom("a claim through another Config", c.send(&[ix], &[&creator]), 18);
+    }
     t.custom("a sweep to another treasury", { let ix = sweep_ix(&c, &p, &pool, &p.buyback_vault, &other); c.send(&[ix], &[]) }, 16);
     let (bv0, tv0) = (c.balance(&p.buyback_vault), c.balance(&p.treasury));
     let r = { let ix = sweep_ix(&c, &p, &pool, &p.buyback_vault, &p.treasury); c.send(&[ix], &[]) };
@@ -740,9 +889,20 @@ fn main() {
     let r = { let ix = claim_ix(&c, &p, &pool, &creator.pubkey(), &creator_wsol); c.send(&[ix], &[&creator]) };
     t.check("ClaimCreatorFees: all of it, to the creator", r.is_ok() && c.balance(&creator_wsol) - w0 == cr0 && ledgers(&c, &pool.key).0 == 0, format!("{r:?}"));
     t.check("the pool's SOL vault holds its reserve exactly", c.balance(&pool.vault_b) == c.u64_at(&pool.key, RES_B), "");
+    {
+        // a statistic at its limit stops there; the trade still goes through
+        let mut a = c.svm.get_account(&pool.key).unwrap();
+        a.data[360..368].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        c.svm.set_account(pool.key, a).unwrap();
+        let r = { let ix = swap_ix(&c, &pool, &creator.pubkey(), true, SOL / 100, 1); c.send(&[ix], &[&creator]) };
+        t.check("a swap with the volume at its limit: it goes through, the volume stays at 2^64 - 1", r.is_ok() && c.u64_at(&pool.key, 360) == u64::MAX, format!("{r:?}"));
+    }
 
     // ---------------------------------------------------------------- buyback and burn
     println!("Buyback and burn");
+    let mut clock: Clock = c.svm.get_sysvar();
+    clock.unix_timestamp = 1_800_000_000;
+    c.svm.set_sysvar(&clock);
     let vault = c.balance(&p.buyback_vault);
     let (ra, rb) = (c.u64_at(&lean_pool.key, RES_A), c.u64_at(&lean_pool.key, RES_B));
     let sol_in = vault.min(SOL / 4);
@@ -765,6 +925,19 @@ fn main() {
         let v0 = c.balance(&p.buyback_vault);
         let r = { let ix = buyback_ix(&c, &p, &lean_pool, &p.keeper.pubkey(), 2 * SOL, 1); c.send(&[ix], &[&p.keeper]) };
         t.check("one call spends at most the cap (0.25 SOL)", r.is_ok() && v0 - c.balance(&p.buyback_vault) == SOL / 4, format!("{r:?}"));
+        // the admin's interval: one hour between buybacks
+        let ix = params_interval_ix(&c, &p, &p.admin.pubkey(), [100, 5, 400, 25, 500, 25, 5, 5], 50 * SOL, SOL / 4, 3600);
+        c.send(&[ix], &[&p.admin]).unwrap();
+        let last = c.u64_at(&p.config, 304);
+        t.check("the last buyback's time is recorded", last == 1_800_000_000, format!("{last}"));
+        let at = |c: &mut Chain, t: i64| { let mut k: Clock = c.svm.get_sysvar(); k.unix_timestamp = t; c.svm.set_sysvar(&k); };
+        at(&mut c, 1_800_000_000 + 3599);
+        t.custom("a buyback within the interval", { let ix = buyback_ix(&c, &p, &lean_pool, &p.keeper.pubkey(), SOL / 10, 1); c.send(&[ix], &[&p.keeper]) }, 17);
+        at(&mut c, 1_800_000_000 + 3600);
+        let r = { let ix = buyback_ix(&c, &p, &lean_pool, &p.keeper.pubkey(), SOL / 10, 1); c.send(&[ix], &[&p.keeper]) };
+        t.check("a buyback once the interval has passed", r.is_ok() && c.u64_at(&p.config, 304) == 1_800_003_600, format!("{r:?}"));
+        let ix = params_ix(&c, &p, &p.admin.pubkey(), [100, 5, 400, 25, 500, 25, 5, 5], 50 * SOL, SOL / 4);
+        c.send(&[ix], &[&p.admin]).unwrap();
     }
 
     // ---------------------------------------------------------------- OpenPool rules

@@ -284,9 +284,9 @@ theorem key_kc {s : SvmState} {dst src p : Ptr} (hd : dst.toNat + 32 < 2 ^ 64) (
 /-! ## The pool's record -/
 
 /-- A new launch's record at `d`, the pool's data, in the state `t`, from the state `s`: each field, from Config's
-parameters at `c`, the accounts' keys and the slot. -/
-structure PoolRecord (s t : SvmState) (d c : Ptr) (bump : UInt8) (mint wsolMint vaultA vaultB lpMint auth creator : Ptr)
-    (slot : UInt64) : Prop where
+parameters at `c`, the accounts' keys (Config's own, `cfg`, among them) and the slot. -/
+structure PoolRecord (s t : SvmState) (d c : Ptr) (bump : UInt8)
+    (mint wsolMint vaultA vaultB lpMint auth creator cfg : Ptr) (slot : UInt64) : Prop where
   magic : t.readU64 d = poolMagic
   bump : t.mem (d + 8) = bump
   decA : t.mem (d + 9) = launchDecimals
@@ -316,13 +316,16 @@ structure PoolRecord (s t : SvmState) (d c : Ptr) (bump : UInt8) (mint wsolMint 
   launchSlot : t.readU64 (d + 312) = slot
   graduation : t.readU64 (d + 320) = s.readU64 (c + 288)
   shares : t.readU64 (d + 224) = 0
-  tail : ∀ x : UInt64, d.toNat + 328 ≤ x.toNat → x.toNat < d.toNat + 512 → t.mem x = 0
+  /-- The Config the pool was launched under: the only one Sweep, Graduate and Claim take with it. -/
+  kConfig : key t (d + 400) = key s (cfg + 8)
+  tail : ∀ x : UInt64, d.toNat + 328 ≤ x.toNat → x.toNat < d.toNat + 400 → t.mem x = 0
+  tail2 : ∀ x : UInt64, d.toNat + 432 ≤ x.toNat → x.toNat < d.toNat + 512 → t.mem x = 0
 
 /-- `writeLaunchPool`'s result: the record (all 512 bytes zero first, so no shares and no running totals from
-byte 328 on), and nothing outside the record changed. -/
-structure PoolWritten (s t : SvmState) (d c : Ptr) (bump : UInt8) (mint wsolMint vaultA vaultB lpMint auth creator : Ptr)
-    (slot : UInt64) : Prop where
-  record : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator slot
+byte 328 on, but for Config's address at 400), and nothing outside the record changed. -/
+structure PoolWritten (s t : SvmState) (d c : Ptr) (bump : UInt8)
+    (mint wsolMint vaultA vaultB lpMint auth creator cfg : Ptr) (slot : UInt64) : Prop where
+  record : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator cfg slot
   frame : ∀ x : UInt64, (x.toNat < d.toNat ∨ d.toNat + 512 ≤ x.toNat) → t.mem x = s.mem x
   only : Only s t
   sp : t.stackSp = s.stackSp
@@ -330,19 +333,19 @@ structure PoolWritten (s t : SvmState) (d c : Ptr) (bump : UInt8) (mint wsolMint
 /-- A `PoolRecord` carries over to states agreeing with these on what it reads: the seven keys and Config's
 parameters in the state before, the record in the state after. -/
 theorem PoolRecord.transport {s s2 t t2 : SvmState} {d c : Ptr} {bump : UInt8}
-    {mint wsolMint vaultA vaultB lpMint auth creator : Ptr} {slot : UInt64}
+    {mint wsolMint vaultA vaultB lpMint auth creator cfg : Ptr} {slot : UInt64}
     (hd : d.toNat + 2 ^ 20 < 2 ^ 64) (hc : c.toNat + 2 ^ 20 < 2 ^ 64)
     (q1 : mint.toNat + 2 ^ 20 < 2 ^ 64) (q2 : wsolMint.toNat + 2 ^ 20 < 2 ^ 64) (q3 : vaultA.toNat + 2 ^ 20 < 2 ^ 64)
     (q4 : vaultB.toNat + 2 ^ 20 < 2 ^ 64) (q5 : lpMint.toNat + 2 ^ 20 < 2 ^ 64) (q6 : auth.toNat + 2 ^ 20 < 2 ^ 64)
-    (q7 : creator.toNat + 2 ^ 20 < 2 ^ 64)
-    (hK : ∀ a ∈ [mint, wsolMint, vaultA, vaultB, lpMint, auth, creator], ∀ x : UInt64, a.toNat + 8 ≤ x.toNat →
+    (q7 : creator.toNat + 2 ^ 20 < 2 ^ 64) (q8 : cfg.toNat + 2 ^ 20 < 2 ^ 64)
+    (hK : ∀ a ∈ [mint, wsolMint, vaultA, vaultB, lpMint, auth, creator, cfg], ∀ x : UInt64, a.toNat + 8 ≤ x.toNat →
       x.toNat < a.toNat + 40 → s2.mem x = s.mem x)
     (hC : ∀ x : UInt64, c.toNat + 272 ≤ x.toNat → x.toNat < c.toNat + 296 → s2.mem x = s.mem x)
     (hT : ∀ x : UInt64, d.toNat ≤ x.toNat → x.toNat < d.toNat + 512 → t2.mem x = t.mem x)
-    (R : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator slot) :
-    PoolRecord s2 t2 d c bump mint wsolMint vaultA vaultB lpMint auth creator slot := by
+    (R : PoolRecord s t d c bump mint wsolMint vaultA vaultB lpMint auth creator cfg slot) :
+    PoolRecord s2 t2 d c bump mint wsolMint vaultA vaultB lpMint auth creator cfg slot := by
   simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at hK
-  obtain ⟨k1, k2, k3, k4, k5, k6, k7⟩ := hK
+  obtain ⟨k1, k2, k3, k4, k5, k6, k7, k8⟩ := hK
   have hD : ∀ o : UInt64, o.toNat ≤ 1024 → (d + o).toNat = d.toNat + o.toNat := fun o ho => by
     rw [UInt64.toNat_add]; omega
   have hCc : ∀ o : UInt64, o.toNat ≤ 1024 → (c + o).toNat = c.toNat + o.toNat := fun o ho => by
@@ -369,9 +372,9 @@ theorem PoolRecord.transport {s s2 t t2 : SvmState} {d c : Ptr} {bump : UInt8}
     rd_of (by rw [hCc 288 (by decide)]; simp; omega) fun x a b => hC x (by rw [hCc 288 (by decide)] at a; simp at a; omega)
       (by rw [hCc 288 (by decide)] at b; simp at b; omega)
   obtain ⟨f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24,
-    f25, f26, f27, f28, f29, f30⟩ := R
+    f25, f26, f27, f28, f29, f30, f31, f32⟩ := R
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-    ?_, ?_⟩
+    ?_, ?_, ?_, ?_⟩
   · rw [← f1, ← UInt64.add_zero d, t64 0 (by decide)]
   · rw [← f2, t8 8 (by decide)]
   · rw [← f3, t8 9 (by decide)]
@@ -401,27 +404,32 @@ theorem PoolRecord.transport {s s2 t t2 : SvmState} {d c : Ptr} {bump : UInt8}
   · rw [← f27, t64 312 (by decide)]
   · rw [t64 320 (by decide), f28, c64]
   · rw [t64 224 (by decide), f29]
-  · intro x h1 h2; rw [hT x (by omega) (by omega)]; exact f30 x h1 h2
+  · rw [tk 400 (by decide), f30, kk cfg q8 k8]
+  · intro x h1 h2; rw [hT x (by omega) (by omega)]; exact f31 x h1 h2
+  · intro x h1 h2; rw [hT x (by omega) (by omega)]; exact f32 x h1 h2
 
 set_option hygiene false in
 /-- The side conditions of `writeLaunchPool_ok`: on the numbers the addresses stand for. -/
 macro "pdisch" : tactic => `(tactic| first
-  | ((try simp only [hD, hC, hM, hW, hVA, hVB, hL, hA, hR, UInt64.reduceToNat, Nat.reduceLeDiff, Nat.reducePow]);
+  | ((try simp only [hD, hC, hM, hW, hVA, hVB, hL, hA, hR, hG, UInt64.reduceToNat, Nat.reduceLeDiff, Nat.reducePow]);
      omega))
 
 set_option maxRecDepth 100000 in
 set_option maxHeartbeats 40000000 in
 /-- `writeLaunchPool`, for a pool's data above the creator's and the mint's keys and below the other accounts and
 Config's data. -/
-theorem writeLaunchPool_ok {d c : Ptr} {bump : UInt8} {mint wsolMint vaultA vaultB lpMint auth creator : AccountView}
+theorem writeLaunchPool_ok {d c : Ptr} {bump : UInt8}
+    {mint wsolMint vaultA vaultB lpMint auth creator cfg : AccountView}
     {slot : UInt64} {s s' : SvmState} {u : Unit}
     (hlo1 : creator.toNat + 40 ≤ d.toNat) (hlo2 : mint.toNat + 40 ≤ d.toNat)
     (hi1 : d.toNat + 512 ≤ auth.toNat) (hi2 : d.toNat + 512 ≤ vaultA.toNat) (hi3 : d.toNat + 512 ≤ vaultB.toNat)
     (hi4 : d.toNat + 512 ≤ lpMint.toNat) (hi5 : d.toNat + 512 ≤ c.toNat) (hi6 : d.toNat + 512 ≤ wsolMint.toNat)
+    (hi7 : d.toNat + 512 ≤ cfg.toNat)
     (t1 : auth.toNat + 2 ^ 20 < 2 ^ 64) (t2 : vaultA.toNat + 2 ^ 20 < 2 ^ 64) (t3 : vaultB.toNat + 2 ^ 20 < 2 ^ 64)
     (t4 : lpMint.toNat + 2 ^ 20 < 2 ^ 64) (t5 : c.toNat + 2 ^ 20 < 2 ^ 64) (t6 : wsolMint.toNat + 2 ^ 20 < 2 ^ 64)
-    (h : writeLaunchPool d c bump mint wsolMint vaultA vaultB lpMint auth creator slot s = .ok u s') :
-    PoolWritten s s' d c bump mint wsolMint vaultA vaultB lpMint auth creator slot := by
+    (t7 : cfg.toNat + 2 ^ 20 < 2 ^ 64)
+    (h : writeLaunchPool d c bump mint wsolMint vaultA vaultB lpMint auth creator cfg slot s = .ok u s') :
+    PoolWritten s s' d c bump mint wsolMint vaultA vaultB lpMint auth creator cfg slot := by
   unfold writeLaunchPool at h
   rw [memset_bind] at h
   generalize ht0 : zeroFill s d Launchpad.poolSize = t0 at h
@@ -441,7 +449,7 @@ theorem writeLaunchPool_ok {d c : Ptr} {bump : UInt8} {mint wsolMint vaultA vaul
       rd_of (by rw [e]; simp; omega) fun x a b => hz x (by rw [e] at a; simp at a; omega)
         (by rw [e] at b; simp at b; omega)
     rw [this]; simp [SvmState.readU64, SvmState.readU32]
-  have W : PoolRecord t0 s' d c bump mint wsolMint vaultA vaultB lpMint auth creator slot ∧
+  have W : PoolRecord t0 s' d c bump mint wsolMint vaultA vaultB lpMint auth creator cfg slot ∧
       (∀ x : UInt64, (x.toNat < d.toNat ∨ d.toNat + 512 ≤ x.toNat) → s'.mem x = t0.mem x) ∧ Only t0 s' ∧
       s'.stackSp = t0.stackSp := by
     unfold storeU64 storeU8 storeU16 loadU64 loadU16 AccountView.keyPtr at h
@@ -464,27 +472,32 @@ theorem writeLaunchPool_ok {d c : Ptr} {bump : UInt8} {mint wsolMint vaultA vaul
       rw [UInt64.toNat_add]; omega
     have hR : ∀ o : UInt64, o.toNat ≤ 1024 → (creator + o).toNat = creator.toNat + o.toNat := fun o ho => by
       rw [UInt64.toNat_add]; omega
+    have hG : ∀ o : UInt64, o.toNat ≤ 1024 → (cfg + o).toNat = cfg.toNat + o.toNat := fun o ho => by
+      rw [UInt64.toNat_add]; omega
     simp only [Launchpad.offMagic, Launchpad.offBump, Launchpad.offDecA, Launchpad.offDecB, Launchpad.offFee,
       Launchpad.offMintA, Launchpad.offMintB, Launchpad.offVaultA, Launchpad.offVaultB, Launchpad.offLpMint,
       Launchpad.offAuth, Launchpad.offResA, Launchpad.offResB, Launchpad.offVirtA, Launchpad.offVirtB,
       Launchpad.offVersion, Launchpad.offPhase, Launchpad.offKind, Launchpad.offCurveFee, Launchpad.offCurveCreator,
       Launchpad.offSnipeStart, Launchpad.offSnipeSlots, Launchpad.offAmmLp, Launchpad.offAmmProtocol,
       Launchpad.offAmmCreator, Launchpad.offCreator, Launchpad.offLaunchSlot, Launchpad.offGraduation, cGraduation,
-      cCurveFee, cCurveCreator, cSnipeStart, cSnipeSlots, cAmmLp, cAmmProtocol, cAmmCreator, UInt64.add_zero,
-      ABI.accKeyOffset, UInt64.add_assoc, UInt64.reduceAdd] at z64 ⊢
+      cCurveFee, cCurveCreator, cSnipeStart, cSnipeSlots, cAmmLp, cAmmProtocol, cAmmCreator, Launchpad.offConfig,
+      UInt64.add_zero, ABI.accKeyOffset, UInt64.add_assoc, UInt64.reduceAdd] at z64 ⊢
     refine ⟨⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-      ?_, ?_, ?_, ?_⟩, ?_, ⟨_, _, rfl⟩, rfl⟩
+      ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_, ⟨_, _, rfl⟩, rfl⟩
     all_goals try intro x hx hx'
     all_goals try intro x hx
     all_goals try simp (disch := pdisch) only [rd_apart, rd_same, rd_apart8, rd16', kc_rd, mw8, mw16, mw64, kc_mem,
       mem_writeU8_self, mem_w16_lo, rd16_w8, rd16_w16, rd16_w64, kc_rd16, rd16_same, key_w64, key_w8, key_w16,
       key_kc, kc_key]
-    all_goals first | exact z64 | exact hz x (by omega) hx'
+    all_goals first
+      | exact z64
+      | exact hz x (by omega) (by omega)
+      | simp (disch := pdisch) only [key, UInt64.add_assoc, UInt64.reduceAdd, rd_same, rd_apart]
   obtain ⟨R, F, O, SP⟩ := W
   refine ⟨PoolRecord.transport (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    (by omega) ?_ ?_ (fun _ _ _ => rfl) R, fun x hx => (F x hx).trans (hout x hx), hon0.trans O, SP.trans hsp0⟩
+    (by omega) (by omega) ?_ ?_ (fun _ _ _ => rfl) R, fun x hx => (F x hx).trans (hout x hx), hon0.trans O, SP.trans hsp0⟩
   · simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq]
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> exact fun x h1 h2 => (hout x (by omega)).symm
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> exact fun x h1 h2 => (hout x (by omega)).symm
   · exact fun x h1 h2 => (hout x (by omega)).symm
 
 /-! ## What keeps the clock, in a launch -/

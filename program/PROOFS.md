@@ -5,6 +5,10 @@ deployed, on Lean's three standard axioms only (plus stated, argued assumptions 
 SPL Token / Token-2022 / System programs, which are not ours to prove). This file is the plan and the tracker;
 it is updated as work lands.
 
+**Where it stands.** Layers 1 and 2 are done: every instruction is proved whole, from the entrypoint, about the Lean
+source. Layer 3 has not started, so **no theorem is yet about the deployed bytes** (`build/launchpad.so`), and the
+protocol-wide invariants below are goals, not yet theorems.
+
 ## The three layers
 
 1. **Arithmetic (Layer 1).** What each step function computes. `Launchpad/Verify.lean`.
@@ -40,17 +44,24 @@ re-entering the callee. Work items:
 
 Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer rule) and Kit's (input walk
 `skipV`, `InputLaidOut`). Per instruction, a `…Done` property and a theorem `∀ input s s', entrypoint input s =
-.ok () s' → InputLaidOut s → op = k → …Done (walk s) s s'`. The protocol-level invariants then follow:
+.ok () s' → InputLaidOut s → op = k → …Done (walk s) s s'`.
+
+The protocol-level invariants are **goals, not yet theorems**: each would be a fold of the fifteen `…Done` frames
+over a sequence of instructions, and none is proved yet (see the tracker). The per-instruction theorems are what
+they would be built from:
 
 * **Solvency:** a pool's SOL vault holds at least its reserve plus its three fee ledgers, after every instruction
   (exactly, where no one else pays into it).
 * **Supply:** a launch's supply is 10^15 and can never change (no mint authority); the curve sells at most 8·10^14.
 * **Locked liquidity:** a launch's first shares can never be withdrawn.
 * **Fees:** every fee is split exactly as `feeSplit` says, into the ledgers, and leaves them only by Sweep (to the
-  Config's vaults) and Claim (to the creator).
+  vaults of the pool's own Config, the one it recorded when it was launched or opened) and Claim (to the creator).
 * **Buyback:** the buyback vault is spent only by BuybackAndBurn, only on LEAN in the Config's LEAN pool, at most
   the cap a call, and exactly the LEAN bought is burnt.
-* **Authority:** Config changes only by its admin, within the caps; InitConfig only by the upgrade authority, once.
+* **Authority:** Config changes only by its admin, within the caps; InitConfig only by the upgrade authority. Not
+  "once": the upgrade authority can make one Config per off-curve bump of `["config", bump]` (lean-svm offers no
+  syscall to check that a bump is the canonical one), so the program binds each pool to the Config it was created
+  under instead (below, "A pool's Config").
 
 ## Progress
 
@@ -63,9 +74,28 @@ Reuse lean-amm's AmmProofs infrastructure (frames, token-transfer specs, signer 
 | L3.3 refine_fun | |
 | L3.4 generator | |
 | L3.5 functions of launchpad.so | |
-| Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` |
+| Layer 2 infrastructure | `LaunchpadProofs/Checks.lean`: stepping lemmas (`run_simp`), the input walk (`acc`, `nAcc`, `opOf`, `progIdOf`), `checkPool_ok`, `checkPoolRead_ok`, `checkConfig_ok`, `addAt_ok` (ledgers), `addStat_run` (statistics) |
 | Layer 2 per instruction (15) | 15 of 15: Graduate, UpdateParams, SetRole, SetLeanPool, Sweep, Claim, Buy, Sell, Swap, Deposit, Withdraw, OpenPool, InitConfig, BuybackAndBurn, Launch (`entrypoint_…`) |
-| Protocol invariants | |
+| Protocol invariants | not started: the list above is goals |
+| The contracts admit the program's runs | `LaunchpadProofs/Witness.lean` (`witH_all`) and `WitnessRuns.lean`: one handler meets every contract, and every instruction runs successfully under it (below, "For auditors") |
+
+## Layer 2: a pool's Config, statistics, the admin
+
+**A pool's Config.** Launch and OpenPool write the Config they were given into the pool's record (bytes 400 to 432,
+`PoolRecord.kConfig`, `openedPool`). Sweep, Graduate and Claim take only that Config with the pool (`configRec` in
+`SweepDone` and `ClaimDone`; `graduate_ok`), so a second Config, which only the upgrade authority can make, can
+never receive or count another Config's pools' fees.
+
+**Statistics.** The running totals (a pool's volume, fees, payouts to the creator, buyback and treasury; Config's
+launches, graduations, sweeps, creator payouts, SOL spent, LEAN burnt and buybacks) are statistics: each rises by
+its amount and stops at `2^64 - 1` (`satAdd`, `addStat_run`), so no count can ever block a trade. The fee ledgers
+and the reserves, which hold value, use checked addition (`addAt_ok`): an overflow there fails the instruction.
+
+**The admin.** `updateParams_ok`: the parameters are within their caps, the least time between buybacks among them
+(at most 7 days, `ParamsOk.interval`), and Config changes exactly as `paramsSet` says. `setRole_ok`: a new admin
+must sign too. `setLeanPool_ok`: the admin may replace the LEAN pool with another pool of LEAN against wSOL in its
+AMM phase. `buybackAndBurn_ok`: there was no buyback before, or the last was at least Config's interval ago
+(`BuybackDone.interval`); the default is an hour.
 
 ## Layer 2: the form of a theorem
 
@@ -152,10 +182,12 @@ memory its handler proposed), raw-memory lemmas, and the System program's `Alloc
 `entrypoint_initConfig`: a successful InitConfig checked `InitOk` (among it: the signer is the program's upgrade
 authority, as the program's ProgramData records it); the global authority is `["auth", config, authBump]` unless
 it signed; after the three System calls only Config's owner, length and data changed above the stack; the final
-state is exactly `initedConfig` of that state; the LEAN mint is `MintHarmless`. Config did not sign, so under
+state is exactly `initedConfig` of that state (the record, then the default parameters, the least time between
+buybacks, an hour, among them); the LEAN mint is `MintHarmless`. Config did not sign, so under
 Agave's signer rule its address is the one `["config", bump]` derives for the program (`createConfig_pda`,
 `LaunchpadProofs/Signers.lean`): the System calls that create it could only have been signed by those seeds. The
-bump is the instruction's, so one Config per bump is possible; each is the program's own address.
+bump is the instruction's, so one Config per bump is possible; each is the program's own address, and each pool
+takes only the Config it was created under ("A pool's Config", above).
 
 ## Layer 2: buyback and burn
 
@@ -167,7 +199,8 @@ more than 0) on lean-amm's `swapStep` against the pool's reserves; and `BuybackD
 wSOL into the SOL vault, the LEAN vault paid the LEAN out into the burn account, which burnt it at once (its
 balance ends as it began, the supply fell by exactly that much, and the account is of the LEAN mint and owned by
 Config's authority); the pool's reserves are the swap's and its volume rose by the SOL; Config's totals rose by
-the SOL, the LEAN and one buyback; the last buyback's time is the clock's; nothing else above the stack changed;
+the SOL, the LEAN and one buyback (statistics, `satAdd`); the last buyback was none or at least Config's interval
+before the clock's time, which is now the last buyback's; nothing else above the stack changed;
 each vault paid only on a call signed for its authority. The clock's time is carried through the four calls by
 `KeepsClock` (`kc_transferSigned`, `kc_burnSigned`: no call the program makes changes it). Two more assumptions:
 Token-2022's `TransferChecked` and `BurnChecked` for the LEAN mint.
@@ -190,7 +223,8 @@ Then `Launched`: the pool's record is exactly `PoolRecord` (every field: the key
 time, the curve's reserves, the launch slot); the mint's supply is `supply`, all of it in the token vault; the mint's
 minting authority is revoked (its 36 bytes zero); the rest of the mint's first 234 bytes are as they were; Config's
 count of launches rose by one; nothing else above the stack changed outside the mint's data length and its data up
-to 560 bytes (the mint's lamports included); the clock and the handler are as they were. And `LaunchMetadata`: the
+to 560 bytes (the mint's lamports included); the clock and the handler are as they were. The record ends with
+Config's address (`kConfig`), and is zero elsewhere from byte 328 (`tail`, `tail2`). And `LaunchMetadata`: the
 mint's data ends with its token-metadata entry, byte for byte (`metaEntry`): update authority none (32 zero bytes),
 so no one can change it; the mint's own address; the name, symbol and URI from the instruction (`launchStrings`);
 no additional fields; the length Token-2022 gives it (`acctLen`: 318 bytes and the strings', 2 more if that is a
@@ -199,7 +233,8 @@ multisig's 355), the rest zero.
 Then the creator's buy: if the instruction asks for none (0 at byte 2), nothing else changed; if it asks for one,
 it is `Bought` (the curve buy of `Buy.lean`, with no surcharge, from the state `Launched` describes) of at most
 Config's cap (`supply / 10000 * devBuyCap`), and the metadata is still `LaunchMetadata`. The buy pays the tokens to
-account 12, the token account the creator names: the program checks its mint, not its owner.
+account 12, which must be a token account of the creator's own: at least 165 bytes, its owner field (bytes 32 to 64)
+the creator's key (`LaunchDone`); Token-2022's transfer checks its mint.
 
 Four more Token-2022 assumptions, one per call (`MetadataInitSpec`, `MetadataUpdateSpec`, `MintToSpec`,
 `RevokeSpec`; see the table). The transfer assumptions for the creator's buy are premises inside `LaunchDone`
@@ -210,7 +245,10 @@ it), asked of the buy alone.
 
 **Reproduce.** From `program/`, with the toolchain in `lean-toolchain`: `make audit`. It builds every proof (Lean's
 kernel checks each one), fails on any `sorry`, `admit`, `axiom`, `native_decide`, `implemented_by`, `extern`,
-`unsafe`, `opaque` or `partial def` in `LaunchpadProofs/` and `Launchpad/Verify.lean`, and fails unless every
+`unsafe`, `opaque` or `partial def` in `LaunchpadProofs/`, `Launchpad/Verify.lean` and the program source the proofs
+unfold and lean-svm compiles (`Launchpad/Program.lean`, `LeanAmm/Program.lean`, `LeanAmm/Math.lean`; comments
+stripped first), re-runs every instruction under the witness handler (`LaunchpadProofs/WitnessRuns.lean`, below),
+and fails unless every
 launchpad theorem in `scripts/Axioms.lean` rests on `propext`, `Classical.choice` and `Quot.sound` only. lean-amm's
 own `LeanAmm.Verify` theorems are printed there for comparison; they also rest on `bv_decide`'s native
 certificates, which is why the launchpad re-proves the one it uses (`LaunchpadProofs/AmmMath.lean`).
@@ -225,7 +263,31 @@ certificates, which is why the launchpad re-proves the one it uses (`LaunchpadPr
   writes are rolled back (its fee is still charged, and a durable nonce may advance).
 * "Nothing else changed" (each theorem's `frame`) covers every byte at or above the stack pointer, which
   includes every account's lamports, owner, flags and data, not only the fields named.
-* Instructions not yet proven at Layer 2: see the tracker.
+* The protocol-wide invariants ("Layer 2 strategy") are not yet proven; the per-instruction theorems are.
+
+**The contracts are consistent, and admit the program's own runs.** Every `entrypoint_…` theorem reads "the run
+succeeded → the handler meets these contracts → conclusion". A handler that refuses every call meets every contract,
+so that alone shows nothing; were the contracts contradictory, or at odds with the calls the program makes, no run
+could both succeed and meet them, and the theorems would be true of no run. Two checks rule this out:
+* `witH_all` (`LaunchpadProofs/Witness.lean`, checked by the kernel): one handler, `witH`, meets every contract
+  the theorems take, together: `TransferSpec` for both token programs and every mint policy, `TokenBurnSpec`,
+  `TokenBurnCheckedSpec`, `MintToSpec`, `RevokeSpec`, `MetadataInitSpec`, `MetadataUpdateSpec`,
+  `AllocateZeroSpec`, `AllocateSpec` and `AssignSpec`. It answers each call as the token programs do when they
+  succeed (checking what the contract lists, writing exactly what it says) and lean-svm's model of the System
+  program; it does not check signatures, seeds or extensions, so it shows consistency, not that Agave is `witH`.
+* `LaunchpadProofs/WitnessRuns.lean` (evaluated by Lean, not the kernel): the source entrypoint runs under `witH`
+  on one recorded input per instruction (all 15, and Launch with and without the creator's buy), the loader's
+  input exactly as Agave serializes it for the compiled program in the Rust tests (`witness/`, `make witness`).
+  Every run succeeds, and every account the program owns ends byte for byte as the compiled program left it in
+  LiteSVM. A contract no successful run could meet, or a source that differs from the build on these runs, fails
+  the build and the audit.
+
+**Design choices reviewers asked about.** Kept as they are, on purpose:
+* Sweep pays the buyback and treasury ledgers in one instruction, so a treasury account that can no longer receive
+  blocks both until the admin points Config at another (`SetRole`).
+* Launch, Graduate, Sweep and Claim take Config writable, for its running totals; every one of them therefore
+  write-locks the one Config account. The totals are kept for the site's statistics; the cost is that these four
+  instructions are serialized protocol-wide within a block.
 
 **Which real runs a theorem covers.** Every program assumption (`TransferSpec`, `MintToSpec`,
 `MetadataInitSpec`, …) is a `∀` over all memories and calls. The real token programs do not meet several of them on

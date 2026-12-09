@@ -133,6 +133,11 @@ console.log("Fees");
   check("the creator claims their fees", p.creatorOwed === 0n && gained > owed - 20_000n && gained <= owed, `${gained} vs ${owed}`);
   check("the vault balances after the sweep and claim", await vaultOk(p));
 
+  // Config's least time between buybacks, on the cluster's clock (the program refuses one sooner)
+  while (c1.lastBuyback > 0n &&
+      BigInt((await connection.getBlockTime(await connection.getSlot())) ?? 0) < c1.lastBuyback + c1.buybackInterval) {
+    await sleep(2000);
+  }
   const leanPool = await pool(c1.leanPool);
   const vault = (await connection.getAccountInfo(c1.buybackVault)).data.readBigUInt64LE(64);
   const spend = vault < c1.maxBuybackSol ? vault : c1.maxBuybackSol;
