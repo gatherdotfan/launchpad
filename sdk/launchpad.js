@@ -372,11 +372,17 @@ export async function launchTxs(connection, program, creator, { name, symbol, ur
     initMint2Ix(TOKEN, a.lpMint, DECIMALS, a.auth),
     createAtaIx(creator, a.auth, a.mint, TOKEN_2022),
     createAtaIx(creator, a.auth, WSOL));
+  const launch = launchTx(program, creator, a, { name, symbol, uri, devBuy, devMinOut, priority });
+  return { accounts: a, mint: a.mint, pool: a.pool, keys: { pool, mint: a.mint, lpMint: a.lpMint },
+    setup: { tx: setup, signers: [mint, pool, lp] }, launch: { tx: launch, signers: [pool] } };
+}
+/** A launch's second transaction, on the accounts its first created (`a`, from `launchAccounts`): also how a
+ * launch whose second transaction was refused or never signed is finished later, on the same accounts. */
+export function launchTx(program, creator, a, { name, symbol, uri, devBuy = 0n, devMinOut = 0n, priority = 0 }) {
   const launch = new Transaction().add(...budget(400_000, priority));
   launch.add(createAtaIx(creator, creator, a.mint, TOKEN_2022));
   if (devBuy > 0n) launch.add(...wrapIxs(creator, devBuy)); else launch.add(createAtaIx(creator, creator, WSOL));
-  launch.add(launchIx(program, creator, a, { name, symbol, uri, devBuy, devMinOut }), unwrapIx(creator));
-  return { accounts: a, mint: a.mint, pool: a.pool, setup: { tx: setup, signers: [mint, pool, lp] }, launch: { tx: launch, signers: [pool] } };
+  return launch.add(launchIx(program, creator, a, { name, symbol, uri, devBuy, devMinOut }), unwrapIx(creator));
 }
 
 /** A buy on a curve with SOL, graduating the pool in the same transaction when it completes it. */

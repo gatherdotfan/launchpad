@@ -57,8 +57,15 @@ const PAGE_PROGRAMS = [
 ].map((k) => new PublicKey(k).toBuffer());
 
 /** Is this transaction (base64, legacy or v0) one the page builds? Every instruction's program is one the page
- * calls (or a wallet's memo or Lighthouse check); with `ours`, one of them this program. A launch's first
- * transaction (its accounts) calls only the system and token programs. */
+ * calls (or a wallet's memo or Lighthouse check), and one of them is this program; or else it has the exact
+ * shape of the first transaction of a launch or a pool opening (the accounts), which does not call this program:
+ * the compute budget, accounts created for this program's pool and for the token programs' mints, the two
+ * mints initialised (and the metadata pointer), and token accounts created. A plain SOL or token transfer is not
+ * relayed: this relay spends the site's RPC quota only on the site. */
+const SYSTEM_KEY = new PublicKey("11111111111111111111111111111111").toBuffer();
+const BUDGET_KEY = new PublicKey("ComputeBudget111111111111111111111111111111").toBuffer();
+const TOKEN_KEYS = [lp.TOKEN.toBuffer(), lp.TOKEN_2022.toBuffer()], ATA_KEY = lp.ATA.toBuffer();
+const WALLET_KEYS = PAGE_PROGRAMS.slice(5); // the memo programs and Lighthouse, which wallets may add
 function pageTransaction(base64) {
   if (typeof base64 !== "string" || base64.length > 1700) return false;
   const b = Buffer.from(base64, "base64");
@@ -72,16 +79,40 @@ function pageTransaction(base64) {
   o += 32 * keys + 32;
   if (o > b.length) return false;
   const key = (j) => b.subarray(at + 32 * j, at + 32 * j + 32);
-  const n = len();
+  const n = len(), ixs = [];
   for (let i = 0; i < n; i++) {
     if (o >= b.length) return false;
     const k = b[o++];
     if (k >= keys) return false;
     const p = key(k);
     if (!p.equals(PROGRAM_KEY) && !PAGE_PROGRAMS.some((q) => q.equals(p))) return false;
-    skip(1); skip(1);
+    skip(1);
+    const dl = len();
+    if (o + dl > b.length) return false;
+    ixs.push({ p, d: b.subarray(o, o + dl) });
+    o += dl;
   }
-  return n > 0 && o <= b.length;
+  if (n === 0 || o > b.length) return false;
+  if (ixs.some((x) => x.p.equals(PROGRAM_KEY))) return true;
+  // no instruction of this program: a launch's (or a pool opening's) accounts, and nothing else
+  let ownPool = false;
+  for (const { p, d } of ixs) {
+    if (p.equals(BUDGET_KEY) || WALLET_KEYS.some((q) => q.equals(p))) continue;
+    if (p.equals(SYSTEM_KEY)) { // CreateAccount, for this program or a token program
+      if (d.length !== 52 || d.readUInt32LE(0) !== 0) return false;
+      const owner = d.subarray(20, 52);
+      if (owner.equals(PROGRAM_KEY)) { ownPool = true; continue; }
+      if (TOKEN_KEYS.some((q) => q.equals(owner))) continue;
+      return false;
+    }
+    if (TOKEN_KEYS.some((q) => q.equals(p))) { // InitializeMint2, or (Token-2022) the metadata pointer's Initialize
+      if (d[0] === 20 || (p.equals(TOKEN_KEYS[1]) && d[0] === 39 && d[1] === 0)) continue;
+      return false;
+    }
+    if (p.equals(ATA_KEY) && (d.length === 0 || (d.length === 1 && d[0] === 1))) continue; // a token account, created
+    return false;
+  }
+  return ownPool;
 }
 
 /** The client's address, for the rate limits. A proxy's header (X-Real-IP, or the last X-Forwarded-For hop, the
@@ -212,16 +243,16 @@ const plain = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, st
 function poolView(p) {
   const k = p.address.toBase58();
   const meta = tokenMeta.get(p.mintA.toBase58()) || { name: "", symbol: "", image: "", description: "", links: {} };
-  const ts = trades.filter((t) => t.pool === k);
+  const b = book.get(k);
+  // the last 24 h, by the hour: the volume of its hours, and the change since the price before the first
   const day = Date.now() / 1000 - 86400;
-  const last = ts.length ? ts[ts.length - 1] : null;
-  const dayTs = ts.filter((t) => t.t >= day);
-  const firstDay = dayTs[0];
+  const hours = b ? b.hours.filter((c) => c.time + 3600 > day) : [];
+  const from = hours[0]?.open;
   return {
     ...plain(p), meta, priceSol: lp.priceSol(p), mcapSol: lp.mcapSol(p), progress: lp.progress(p),
-    created: created.get(k) || null, trades: ts.length, lastTrade: last?.t || null,
-    volume24h: dayTs.reduce((s, t) => s + t.sol, 0) / 1e9,
-    change24h: firstDay && firstDay.price ? lp.priceSol(p) / firstDay.price - 1 : null,
+    created: created.get(k) || null, trades: b?.count || 0, lastTrade: b?.trades.at(-1)?.t || null,
+    volume24h: hours.reduce((s, c) => s + c.volume, 0),
+    change24h: from ? lp.priceSol(p) / from - 1 : null,
     graduatedAt: graduated.get(k) || null,
   };
 }
@@ -229,7 +260,35 @@ function poolView(p) {
 // ------------------------------------------------------------------ the indexer (the program's events)
 
 const INDEX = join(DATA, "index.json");
-let trades = [], buybacks = [], created = new Map(), graduated = new Map(), claims = [];
+// Each pool's trades: the latest PER_POOL (the trade list and the short charts), how many it has had, and its
+// hourly candles (the hour chart, 24 h volume and change) for the last HOURS; so memory, the index file and the
+// work per request stay bounded however long the server runs. Buybacks and claims: the latest KEEP of each.
+const PER_POOL = 2000, HOURS = 24 * 180, KEEP = 5000;
+let book = new Map(), totalTrades = 0; // pool → { trades, count, hours }
+let buybacks = [], created = new Map(), graduated = new Map(), claims = [];
+const bookOf = (pool) => { let b = book.get(pool); if (!b) book.set(pool, (b = { trades: [], count: 0, hours: [] })); return b; };
+function addTrade(x) {
+  const b = bookOf(x.pool);
+  // in time order (a transaction read late, on a retry, may be older than the last)
+  let i = b.trades.length;
+  while (i > 0 && b.trades[i - 1].t > x.t) i--;
+  b.trades.splice(i, 0, x);
+  if (b.trades.length > PER_POOL) b.trades.splice(0, b.trades.length - PER_POOL);
+  b.count++; totalTrades++;
+  if (x.price == null) return;
+  const time = Math.floor(x.t / 3600) * 3600;
+  let j = b.hours.length;
+  while (j > 0 && b.hours[j - 1].time > time) j--;
+  const c = b.hours[j - 1];
+  if (c && c.time === time) {
+    c.high = Math.max(c.high, x.price); c.low = Math.min(c.low, x.price); c.volume += x.sol / 1e9;
+    if (j === b.hours.length) c.close = x.price;
+  } else {
+    b.hours.splice(j, 0, { time, open: c ? c.close : x.price, high: x.price, low: x.price, close: x.price, volume: x.sol / 1e9 });
+    if (b.hours.length > HOURS) b.hours.splice(0, b.hours.length - HOURS);
+  }
+}
+const capped = (a) => (a.length > KEEP ? a.splice(0, a.length - KEEP) : null);
 const GENESIS = await connection.getGenesisHash(); // a reset ledger (same program address) starts a new index
 let lastSlot = 0; // the newest slot indexed
 let seen = new Set(); // the latest signatures indexed (a page may hold some already seen)
@@ -237,13 +296,16 @@ const unread = new Map(); // signature → { slot, tries }: a transaction the RP
 try {
   const j = JSON.parse(readFileSync(INDEX, "utf8"));
   if (j.program === PROGRAM && j.genesis === GENESIS) {
-    ({ trades, buybacks, claims = [], lastSlot = 0 } = j); created = new Map(j.created); graduated = new Map(j.graduated); seen = new Set(j.seen || []);
+    ({ buybacks, claims = [], lastSlot = 0 } = j); created = new Map(j.created); graduated = new Map(j.graduated); seen = new Set(j.seen || []);
+    if (j.book) { book = new Map(j.book); totalTrades = j.totalTrades || 0; }
+    else for (const x of j.trades || []) addTrade(x); // an index file from before the book
+    capped(buybacks); capped(claims);
   }
 } catch {}
 let dirty = false;
 function save() {
   if (!dirty) return;
-  writeFileSync(INDEX + ".tmp", JSON.stringify({ program: PROGRAM, genesis: GENESIS, lastSlot, seen: [...seen].slice(-5000), trades, buybacks, claims, created: [...created], graduated: [...graduated] }));
+  writeFileSync(INDEX + ".tmp", JSON.stringify({ program: PROGRAM, genesis: GENESIS, lastSlot, seen: [...seen].slice(-5000), book: [...book], totalTrades, buybacks, claims, created: [...created], graduated: [...graduated] }));
   renameSync(INDEX + ".tmp", INDEX);
   dirty = false;
 }
@@ -294,8 +356,8 @@ function record(sig, tx) {
     const v = e.values.map(Number);
     if (e.kind === "launch") { created.set(e.accounts[2], t); continue; }
     if (e.kind === "graduate") { graduated.set(e.accounts[0], t); continue; }
-    if (e.kind === "buyback") { buybacks.push({ t, sig, sol: v[0], lean: v[1] }); continue; }
-    if (e.kind === "claim") { claims.push({ t, sig, pool: e.accounts[1], creator: e.accounts[0], sol: v[0] }); continue; }
+    if (e.kind === "buyback") { buybacks.push({ t, sig, sol: v[0], lean: v[1] }); capped(buybacks); continue; }
+    if (e.kind === "claim") { claims.push({ t, sig, pool: e.accounts[1], creator: e.accounts[0], sol: v[0] }); capped(claims); continue; }
     if (e.kind !== "trade") continue;
     // a curve buy, the creator's buy in Launch, or an AMM swap: [side (1 buy), SOL, tokens, fee]
     const buy = v[0] === 1;
@@ -303,7 +365,7 @@ function record(sig, tx) {
     const user = e.accounts[0];
     const sol = v[1], tokens = v[2], fee = v[3];
     const net = buy ? sol - fee : sol; // a buy's SOL is what was paid, a sale's what the reserve paid
-    trades.push({ t, sig, pool, user, side: buy ? "buy" : "sell", sol: buy ? sol : sol - fee, tokens, fee,
+    addTrade({ t, sig, pool, user, side: buy ? "buy" : "sell", sol: buy ? sol : sol - fee, tokens, fee,
       price: tokens > 0 ? (net / 1e9) / (tokens / 1e6) : null, venue: e.op === 11 ? "amm" : "curve" });
   }
 }
@@ -319,9 +381,20 @@ async function tick() {
 setInterval(tick, POLL).unref();
 
 function candles(pool, seconds) {
+  const b = book.get(pool);
+  if (!b) return [];
+  if (seconds >= 3600) { // from the hourly candles, which reach further back than the latest trades
+    const out = [];
+    for (const h of b.hours) {
+      const time = Math.floor(h.time / seconds) * seconds, c = out[out.length - 1];
+      if (c && c.time === time) { c.high = Math.max(c.high, h.high); c.low = Math.min(c.low, h.low); c.close = h.close; c.volume += h.volume; }
+      else out.push({ ...h, time });
+    }
+    return out;
+  }
   const out = [];
-  for (const x of trades) {
-    if (x.pool !== pool || x.price == null) continue;
+  for (const x of b.trades) {
+    if (x.price == null) continue;
     const time = Math.floor(x.t / seconds) * seconds;
     const c = out[out.length - 1];
     if (c && c.time === time) { c.high = Math.max(c.high, x.price); c.low = Math.min(c.low, x.price); c.close = x.price; c.volume += x.sol / 1e9; }
@@ -410,7 +483,7 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname;
   const ip = clientIp(req);
   try {
-    if (path === "/health") return send(res, 200, { ok: true, program: PROGRAM, cluster: CLUSTER, pools: pools.size, trades: trades.length, poolsAt });
+    if (path === "/health") return send(res, 200, { ok: true, program: PROGRAM, cluster: CLUSTER, pools: pools.size, trades: totalTrades, poolsAt });
     if (path === "/config.js") return send(res, 200, siteConfig(), "text/javascript; charset=utf-8");
     if (path === "/api/pools") return send(res, 200, { at: poolsAt, pools: [...pools.values()].map(poolView) });
     const one = /^\/api\/pool\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(path);
@@ -418,7 +491,7 @@ const server = http.createServer(async (req, res) => {
     if (path === "/api/trades") {
       const pool = String(url.searchParams.get("pool") || "");
       const limit = Math.max(1, Math.min(200, Math.floor(Number(url.searchParams.get("limit"))) || 50));
-      return send(res, 200, { pool, trades: trades.filter((t) => t.pool === pool).slice(-limit).reverse() });
+      return send(res, 200, { pool, trades: (book.get(pool)?.trades || []).slice(-limit).reverse() });
     }
     if (path === "/api/chart") {
       const pool = String(url.searchParams.get("pool") || "");
@@ -432,7 +505,7 @@ const server = http.createServer(async (req, res) => {
         vaultBal = await connection.getTokenAccountBalance(config.buybackVault).then((r) => r.value.amount).catch(() => vaultBal);
       }
       const vault = vaultBal;
-      return send(res, 200, { config: c, buybackVault: vault, buybacks: buybacks.slice(-50).reverse(), pools: pools.size, trades: trades.length });
+      return send(res, 200, { config: c, buybackVault: vault, buybacks: buybacks.slice(-50).reverse(), pools: pools.size, trades: totalTrades });
     }
     const cr = /^\/api\/creator\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(path);
     if (cr) return send(res, 200, { creator: cr[1], pools: [...pools.values()].filter((p) => p.kind === "launch" && p.creator.toBase58() === cr[1]).map(poolView), claims: claims.filter((c) => c.creator === cr[1]).reverse() });
@@ -480,5 +553,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 await tick();
-server.listen(PORT, () => console.log(`launchpad backend on http://localhost:${PORT} (${CLUSTER}), program ${PROGRAM}, ${pools.size} pools, ${trades.length} trades indexed`));
+server.listen(PORT, () => console.log(`launchpad backend on http://localhost:${PORT} (${CLUSTER}), program ${PROGRAM}, ${pools.size} pools, ${totalTrades} trades indexed`));
 for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { save(); process.exit(0); });

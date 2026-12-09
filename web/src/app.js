@@ -405,6 +405,7 @@ function launchProblems() {
   return out;
 }
 function renderLaunch() {
+  renderPending();
   if (config) {
     $("lGrad").textContent = sol(config.graduationSol, 2);
     $("lFee").textContent = pct(config.curveFeeBps);
@@ -430,6 +431,52 @@ function renderLaunch() {
   if (launching || acting) return; // the button stays as the launch set it
   go.disabled = !!user && (missing.length > 0 || checks.some(([c]) => c === "bad"));
   go.textContent = !user ? "Connect a wallet" : missing.length ? `${missing[0]}, please` : dev > 0n ? `Launch and buy ${sol(dev)} SOL` : "Launch";
+}
+// A launch whose accounts were created (its first transaction) but which was not launched (the second refused,
+// cancelled or lost): kept per wallet in this browser, with the pool's key, so it can be finished on the same
+// accounts instead of their rent (about 0.012 SOL) being left behind.
+const pendingKey = () => `lp.pending.${user?.toBase58()}`;
+const loadPending = () => { try { return user ? JSON.parse(store.get(pendingKey(), "null")) : null; } catch { return null; } };
+const savePending = (v) => { if (!user) return; v ? store.set(pendingKey(), JSON.stringify(v)) : store.del(pendingKey()); };
+function renderPending() {
+  const box = $("lPending"), pend = loadPending();
+  box.hidden = !pend;
+  if (!pend || launching || acting) return;
+  box.innerHTML = `<div class="warn">Your launch of <b>$${esc(pend.symbol)}</b> isn't finished: its accounts are paid for, the launch itself
+    didn't go through.<div style="display:flex;gap:8px;margin-top:8px"><button class="go" type="button" id="pendGo" style="padding:8px 14px">Finish the launch</button>
+    <button class="pill" type="button" id="pendForget">Forget it</button></div></div>`;
+  $("pendGo").onclick = finishPending;
+  $("pendForget").onclick = () => {
+    if (!confirm(`Forget the launch of $${pend.symbol}? The SOL in its accounts (about 0.012) can't be recovered after.`)) return;
+    savePending(null); renderLaunch();
+  };
+}
+async function finishPending() {
+  const pend = loadPending();
+  if (!pend || launching || acting) return;
+  launching = true;
+  try {
+    const poolKey = Keypair.fromSecretKey(Buffer.from(pend.pool, "base64"));
+    const info = await connection.getAccountInfo(poolKey.publicKey);
+    if (!info) { savePending(null); toast("Nothing to finish", "That launch's accounts were never created.", "bad"); return; }
+    if (info.data.readBigUInt64LE(0) !== 0n) { // launched after all (the confirmation was lost)
+      savePending(null); toast(`$${pend.symbol} is launched`, "", "ok");
+      location.hash = `#/t/${poolKey.publicKey.toBase58()}`; return;
+    }
+    const a = lp.launchAccounts(program, poolKey.publicKey, new PublicKey(pend.mint), new PublicKey(pend.lpMint));
+    const devBuy = BigInt(pend.devBuy || "0");
+    const q = devBuy > 0n && config ? lp.devBuyQuote(config, devBuy) : null;
+    const tx = lp.launchTx(program, user, a, { name: pend.name, symbol: pend.symbol, uri: pend.uri, devBuy,
+      devMinOut: q ? lp.atLeast(q.out, settings.slip) : 0n, priority: settings.prio });
+    launching = false; // run() takes over from here
+    const ok = await run($("pendGo"), [["Launch", (s) => sendTx(tx, [poolKey], s)]], null, []);
+    if (ok) {
+      savePending(null);
+      for (let i = 0; i < 20 && !poolAt(a.pool.toBase58()); i++) { await new Promise((r) => setTimeout(r, 1000)); await refreshPools(); }
+      location.hash = `#/t/${a.pool.toBase58()}`;
+    }
+  } catch (e) { toast("The launch didn't go through", said(e), "bad"); }
+  finally { launching = false; if (view === "launch") renderLaunch(); }
 }
 const LAUNCH_FIELDS = ["lName", "lSymbol", "lDesc", "lWeb", "lTw", "lTg", "lDev", "lImage", "lDevMax"];
 $("lGo").onclick = async () => {
@@ -464,8 +511,13 @@ async function launchNow() {
   made = await lp.launchTxs(connection, program, user, { name: f.name, symbol: f.symbol, uri,
     devBuy: dev, devMinOut: q ? lp.atLeast(q.out, settings.slip) : 0n, priority: settings.prio });
   const ok = await run($("lGo"), [
-    ["Create the coin's accounts", (s) => sendTx(made.setup.tx, made.setup.signers, s).then((x) => { mark(2); return x; })],
-    ["Launch", (s) => sendTx(made.launch.tx, made.launch.signers, s)],
+    ["Create the coin's accounts", (s) => sendTx(made.setup.tx, made.setup.signers, s).then((x) => {
+      // paid for: if the launch itself does not go through, it can be finished later on these accounts
+      savePending({ pool: Buffer.from(made.keys.pool.secretKey).toString("base64"), mint: made.keys.mint.toBase58(),
+        lpMint: made.keys.lpMint.toBase58(), name: f.name, symbol: f.symbol, uri, devBuy: String(dev) });
+      mark(2); return x;
+    })],
+    ["Launch", (s) => sendTx(made.launch.tx, made.launch.signers, s).then((x) => { savePending(null); return x; })],
   ], null, []);
   if (ok) {
     mark(3);

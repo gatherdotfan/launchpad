@@ -24,6 +24,7 @@ const tester = keyOf("e2e");
 let passed = 0, failed = 0, shot = 0;
 const check = (what, ok, detail = "") => { ok ? passed++ : failed++; console.log(`${ok ? "  ok " : "  FAIL"} ${what}${!ok && detail !== "" ? "  — " + detail : ""}`); };
 const problems = [];
+let blocking = false; // the test itself is failing a request: its errors are not the page's
 
 // fund the test wallet: the creator buy, the buys to graduation, swaps, liquidity, rent and fees
 const cfg = await lp.fetchConfig(connection, program);
@@ -38,9 +39,9 @@ const browser = await chromium.launch();
 const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
 await ctx.addInitScript((k) => { localStorage.setItem("lp.devkey", k); localStorage.setItem("lp.usedev", "1"); }, Buffer.from(tester.secretKey).toString("base64"));
 const page = await ctx.newPage();
-page.on("console", (m) => { if (m.type() === "error") problems.push(`console: ${m.text()}`); });
+page.on("console", (m) => { if (m.type() === "error" && !blocking) problems.push(`console: ${m.text()}`); });
 page.on("pageerror", (e) => problems.push(`page error: ${e.message}`));
-page.on("requestfailed", (r) => { if (r.url().startsWith(BASE) && r.failure()?.errorText !== "net::ERR_ABORTED") /* a reload's */ problems.push(`request failed: ${r.url()} ${r.failure()?.errorText}`); });
+page.on("requestfailed", (r) => { if (r.url().startsWith(BASE) && !blocking && r.failure()?.errorText !== "net::ERR_ABORTED") /* a reload's */ problems.push(`request failed: ${r.url()} ${r.failure()?.errorText}`); });
 page.on("response", (r) => { if (r.url().startsWith(BASE) && r.status() >= 400) problems.push(`HTTP ${r.status()}: ${r.request().method()} ${r.url()}`); });
 const snap = async (name) => page.screenshot({ path: join(SHOTS, `${String(++shot).padStart(2, "0")}-${name}.png`), fullPage: true });
 const $ = (id) => page.locator("#" + id);
@@ -195,6 +196,42 @@ try {
   const wd = await outcome("Remove liquidity");
   check("removing it goes through", wd === true, String(wd));
   await snap("after-liquidity");
+
+  console.log("An unfinished launch");
+  {
+    // the coin's accounts are created, then the launch never reaches the network (as if refused in the wallet)
+    await page.goto(BASE + "/#/launch");
+    await $("lImage").setInputFiles({ name: "e2e.png", mimeType: "image/png", buffer: png });
+    const sym = `E2F${stamp}`;
+    await $("lName").fill(`E2E Finish ${stamp}`);
+    await $("lSymbol").fill(sym);
+    await $("lDev").fill("");
+    let sends = 0;
+    await page.route("**/api/rpc", (route) => {
+      const body = route.request().postDataJSON();
+      if (body?.method === "sendTransaction" && ++sends === 2) { blocking = true; return route.abort(); }
+      return route.continue();
+    });
+    await $("lGo").click();
+    const first = await outcome("Launch", 180_000);
+    await page.unroute("**/api/rpc");
+    blocking = false;
+    check("a launch whose second transaction is lost fails", first !== true, String(first));
+    await page.reload();
+    await page.locator("#pendGo").waitFor({ timeout: 20_000 });
+    check("the launch page offers to finish it", (await $("lPending").innerText()).includes(sym));
+    await snap("unfinished-launch");
+    await page.locator("#pendGo").click();
+    const finished = await outcome("Launch", 180_000);
+    check("finishing it goes through", finished === true, String(finished));
+    await page.waitForURL(/#\/t\//, { timeout: 40_000 });
+    const addr = page.url().split("#/t/")[1];
+    const fp = await lp.fetchPool(connection, new PublicKey(addr));
+    check("on the accounts made the first time, now a launch", fp.phase === "curve" && fp.creator.equals(tester.publicKey));
+    await page.goto(BASE + "/#/launch");
+    await sleep(1500);
+    check("and the offer is gone", await $("lPending").isHidden());
+  }
 
   console.log("The other pages");
   await page.goto(BASE + "/#/burn");
