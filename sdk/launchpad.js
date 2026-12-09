@@ -438,24 +438,44 @@ export async function send(connection, payer, tx, signers, sign, onSent) {
   await confirm(connection, sig, lastValidBlockHeight);
   return sig;
 }
-export async function confirm(connection, sig, lastValidBlockHeight) {
+/** Waits for `sig`: returns once confirmed; throws its error in words if it failed, or that it expired. An RPC
+ * error on the way (a busy node, a rate limit) is not the transaction's: it asks again, and if the network has
+ * not answered for 90 s it throws an error marked `unknown` (the transaction may still land). `ours(i)`: is
+ * top-level instruction `i` this program's (for `explain`). */
+export async function confirm(connection, sig, lastValidBlockHeight, ours) {
+  let quietSince = Date.now();
   for (let i = 0; ; i++) {
-    const { value: [s] } = await connection.getSignatureStatuses([sig]);
-    if (s?.err) throw new Error(explain(s.err));
+    let s;
+    try {
+      ({ value: [s] } = await connection.getSignatureStatuses([sig]));
+      quietSince = Date.now();
+    } catch {
+      if (Date.now() - quietSince > 90_000) throw Object.assign(new Error("the network didn't answer: check the transaction before trying again"), { unknown: true });
+      await new Promise((r) => setTimeout(r, 1500));
+      continue;
+    }
+    if (s?.err) throw new Error(explain(s.err, ours));
     if (s && (s.confirmationStatus === "confirmed" || s.confirmationStatus === "finalized")) return;
-    if (i % 10 === 9 && lastValidBlockHeight && (await connection.getBlockHeight("confirmed")) > lastValidBlockHeight)
-      throw new Error("the transaction expired before it landed: try again");
+    if (i % 10 === 9 && lastValidBlockHeight) {
+      const h = await connection.getBlockHeight("confirmed").catch(() => 0);
+      if (h > lastValidBlockHeight) throw new Error("the transaction expired before it landed: try again");
+    }
     await new Promise((r) => setTimeout(r, 400));
   }
 }
 
-/** A program error, in words. */
-export function explain(e) {
+/** A program error, in words. `ours(i)`, when given: is top-level instruction `i` this program's? A custom
+ * error code is read as this program's only then (the System and Token programs number theirs too: their 1 is
+ * "not enough"), or when the failing instruction is not known. */
+export function explain(e, ours) {
   const s = typeof e === "string" ? e : JSON.stringify(e?.message ?? e);
   const m = /"Custom":(\d+)/.exec(s) || /custom program error: 0x([0-9a-f]+)/i.exec(s);
   if (m) {
     const n = m[0].includes("0x") ? parseInt(m[1], 16) : Number(m[1]);
-    if (ERRORS[n]) return ERRORS[n];
+    const at = /"InstructionError":\[(\d+)/.exec(s) || /Error processing Instruction (\d+)/i.exec(s);
+    const mine = !ours || !at || ours(Number(at[1]));
+    if (mine && ERRORS[n]) return ERRORS[n];
+    if (!mine && n === 1) return "not enough SOL or tokens for this";
   }
   if (/insufficient (funds|lamports)/i.test(s)) return "not enough SOL";
   return s.length > 240 ? s.slice(0, 240) + "…" : s;

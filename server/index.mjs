@@ -46,7 +46,8 @@ const ALLOWED = new Set([
   "getProgramAccounts", "getMultipleAccounts", "getAccountInfo", "getBalance", "getLatestBlockhash",
   "getMinimumBalanceForRentExemption", "getBlockHeight", "getSignatureStatuses", "sendTransaction",
   "getTokenAccountBalance", "getSlot", "getTokenAccountsByOwner", "getEpochInfo", "getTokenSupply",
-  ...(CLUSTER === "localnet" ? ["requestAirdrop"] : []),
+  // the site's test key gets its SOL here: on the local validator, and on devnet when the test key is offered
+  ...(CLUSTER === "localnet" || (CLUSTER === "devnet" && process.env.DEV_WALLET === "1") ? ["requestAirdrop"] : []),
 ]);
 const PROGRAM_KEY = program.toBuffer();
 const PAGE_PROGRAMS = [
@@ -83,8 +84,14 @@ function pageTransaction(base64) {
   return n > 0 && o <= b.length;
 }
 
+/** The client's address, for the rate limits. A proxy's header (X-Real-IP, or the last X-Forwarded-For hop, the
+ * one the proxy added) counts only when the request comes from a private or local address, so a client
+ * talking to this server directly cannot pick its own. */
 function clientIp(req) {
-  const ip = String(req.headers["x-real-ip"] || req.socket.remoteAddress || "").trim().replace(/^::ffff:/, "");
+  const peer = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+  const proxied = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd][0-9a-f]{2}:)/i.test(peer);
+  const fwd = String(req.headers["x-forwarded-for"] || "").split(",").map((x) => x.trim()).filter(Boolean).pop();
+  const ip = String((proxied && (req.headers["x-real-ip"] || fwd)) || peer).trim().replace(/^::ffff:/, "");
   return ip.includes(":") ? ip.split(":").slice(0, 4).join(":") + "::/64" : ip;
 }
 const recent = new Map();
@@ -185,7 +192,7 @@ async function metaOf(mint) {
         links: { website: safeLink(j.website || j.external_url), twitter: safeLink(j.twitter), telegram: safeLink(j.telegram) } });
     } catch { failed = true; }
   }
-  if (m || k === local.leanMint) tokenMeta.set(k, out);
+  if (acc || k === local.leanMint) tokenMeta.set(k, out);
   if (failed) metaRetry.set(k, Date.now() + 60000); else metaRetry.delete(k);
   return out;
 }
@@ -226,6 +233,7 @@ let trades = [], buybacks = [], created = new Map(), graduated = new Map(), clai
 const GENESIS = await connection.getGenesisHash(); // a reset ledger (same program address) starts a new index
 let lastSlot = 0; // the newest slot indexed
 let seen = new Set(); // the latest signatures indexed (a page may hold some already seen)
+const unread = new Map(); // signature → { slot, tries }: a transaction the RPC could not give yet, asked again each round
 try {
   const j = JSON.parse(readFileSync(INDEX, "utf8"));
   if (j.program === PROGRAM && j.genesis === GENESIS) {
@@ -255,17 +263,26 @@ async function indexOnce() {
     if (page.length < 1000) break;
     before = page[page.length - 1].signature;
   }
+  // with those the RPC could not give before, oldest first
+  for (const [signature, u] of unread) if (!fresh.some((s) => s.signature === signature)) fresh.push({ signature, slot: u.slot, err: null });
   if (!fresh.length) return;
-  const sigs = fresh.reverse();
+  const sigs = fresh.sort((a, b) => a.slot - b.slot);
   for (let i = 0; i < sigs.length; i += 20) {
     const batch = sigs.slice(i, i + 20);
     const txs = await Promise.all(batch.map((s) => s.err ? null :
       connection.getTransaction(s.signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }).catch(() => undefined)));
     txs.forEach((tx, j) => {
-      if (tx === undefined) return; // not readable yet: the next round tries it again
-      if (tx) record(batch[j].signature, tx);
-      seen.add(batch[j].signature);
-      if (batch[j].slot > lastSlot) lastSlot = batch[j].slot;
+      const s = batch[j];
+      if (s.slot > lastSlot) lastSlot = s.slot;
+      // an RPC error, or no transaction yet from a node behind: ask again next round (for about ten minutes)
+      if (tx === undefined || (tx === null && !s.err)) {
+        const u = unread.get(s.signature) || { slot: s.slot, tries: 0 };
+        if (++u.tries < 100) { unread.set(s.signature, u); return; }
+        console.warn(`gave up reading ${s.signature}`);
+      }
+      unread.delete(s.signature);
+      if (tx) record(s.signature, tx);
+      seen.add(s.signature);
     });
   }
   if (seen.size > 10000) seen = new Set([...seen].slice(-5000));
@@ -317,7 +334,9 @@ function candles(pool, seconds) {
 
 const IMAGES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 const TYPES = Object.fromEntries(Object.entries(IMAGES).map(([t, e]) => [e, t]));
-const posted = new Map();
+let vaultBal = "0", vaultAt = 0; // the buyback vault's balance, read at most every 8 s
+const posted = new Map(); // address → times of its metadata uploads in the last ten minutes
+setInterval(() => { const now = Date.now(); for (const [k, v] of posted) if (!v.some((t) => now - t < 600000)) posted.delete(k); }, 60000).unref();
 async function pin(bytes, filename, type) {
   const form = new FormData();
   form.append("file", new Blob([bytes], { type }), filename);
@@ -380,7 +399,7 @@ const STATIC = { "/": "index.html", "/index.html": "index.html", "/app.js": "app
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml" };
 const siteConfig = () => `window.LAUNCHPAD = ${JSON.stringify({
   program: PROGRAM, api: "", rpc: "/api/rpc", cluster: CLUSTER, leanMint: config?.leanMint.toBase58() || local.leanMint || "",
-  source: "https://github.com/gatherdotfan/launchpad", devWallet: CLUSTER === "localnet",
+  source: "https://github.com/gatherdotfan/launchpad", devWallet: CLUSTER === "localnet" || (CLUSTER === "devnet" && process.env.DEV_WALLET === "1"),
 })};\n`;
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https: http://localhost:* http://127.0.0.1:*; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -398,7 +417,7 @@ const server = http.createServer(async (req, res) => {
     if (one) { const p = pools.get(one[1]); return p ? send(res, 200, poolView(p)) : send(res, 404, { error: "no such pool" }); }
     if (path === "/api/trades") {
       const pool = String(url.searchParams.get("pool") || "");
-      const limit = Math.min(200, Number(url.searchParams.get("limit")) || 50);
+      const limit = Math.max(1, Math.min(200, Math.floor(Number(url.searchParams.get("limit"))) || 50));
       return send(res, 200, { pool, trades: trades.filter((t) => t.pool === pool).slice(-limit).reverse() });
     }
     if (path === "/api/chart") {
@@ -408,7 +427,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (path === "/api/stats") {
       const c = config && plain(config);
-      const vault = config ? await connection.getTokenAccountBalance(config.buybackVault).then((r) => r.value.amount).catch(() => "0") : "0";
+      if (config && Date.now() - vaultAt > 8000) {
+        vaultAt = Date.now();
+        vaultBal = await connection.getTokenAccountBalance(config.buybackVault).then((r) => r.value.amount).catch(() => vaultBal);
+      }
+      const vault = vaultBal;
       return send(res, 200, { config: c, buybackVault: vault, buybacks: buybacks.slice(-50).reverse(), pools: pools.size, trades: trades.length });
     }
     const cr = /^\/api\/creator\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(path);

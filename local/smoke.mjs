@@ -1,8 +1,10 @@
 // The whole life of a launch on the local validator, through the SDK, as the site does it: launch with a
 // creator buy, buys and sells (each checked against the SDK's quote to the token), the final buy with
 // Graduate, AMM swaps both ways, a deposit and withdrawal, the sweep, the creator's claim and the keeper's
-// buyback and burn. Run after local/start.sh: `npm run smoke`.
-import { PublicKey, Transaction } from "@solana/web3.js";
+// buyback and burn. Run after local/start.sh: `npm run smoke`. On devnet (NETWORK=devnet, with RPC_URL,
+// LAUNCHPAD_STATE and ADMIN_KEYPAIR as for bootstrap.mjs) the admin funds the two test wallets, and the
+// amounts scale with Config's graduation; stop the keeper first, or it may sweep or buy back in between.
+import { PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import * as lp from "@launchpad/sdk";
 import { SOL, connect, keyOf, readState, sendWith, sleep } from "./lib.mjs";
 
@@ -10,6 +12,7 @@ const st = readState();
 const connection = connect();
 const program = new PublicKey(st.program);
 const creator = keyOf("alice"), trader = keyOf("bob"), keeper = keyOf("keeper");
+const DEVNET = process.env.NETWORK === "devnet";
 let passed = 0, failed = 0;
 const check = (what, ok, detail = "") => { ok ? passed++ : failed++; console.log(`${ok ? "  ok " : "  FAIL"} ${what}${!ok && detail !== "" ? "  — " + detail : ""}`); };
 const tokenBal = async (owner, mint, prog = lp.TOKEN_2022) => {
@@ -25,6 +28,20 @@ const vaultOk = async (p) => {
 
 console.log("Launch");
 const cfg = await lp.fetchConfig(connection, program);
+// a trade's size: a fifth of what graduates a curve (1 SOL on the local validator's 5 SOL)
+const UNIT = cfg.graduationSol / 5n;
+if (DEVNET) {
+  // the admin tops the test wallets up to what this run spends: the creator's buy and rent; the trader's
+  // buys to graduation, the swaps and the deposit
+  const admin = keyOf("admin");
+  const want = [[creator, cfg.graduationSol / 2n + SOL / 20n], [trader, cfg.graduationSol * 2n + SOL / 10n]];
+  const tx = new Transaction();
+  for (const [k, lamports] of want) {
+    const has = BigInt(await connection.getBalance(k.publicKey));
+    if (has < lamports) tx.add(SystemProgram.transfer({ fromPubkey: admin.publicKey, toPubkey: k.publicKey, lamports: lamports - has }));
+  }
+  if (tx.instructions.length) await sendWith(connection, admin, tx);
+}
 const maxDev = lp.maxDevBuy(cfg);
 check("the SDK finds the largest creator buy the cap allows", lp.devBuyQuote(cfg, maxDev).allowed && !lp.devBuyQuote(cfg, maxDev + 1n).allowed, String(maxDev));
 const devBuy = maxDev / 2n;
@@ -51,11 +68,11 @@ while (BigInt(await connection.getSlot()) < p.launchSlot + p.snipeSlots) await s
 check("the surcharge is over", lp.surchargeAt(p, await connection.getSlot()) === 0n, String(slot0));
 {
   p = await pool(l.pool);
-  const q = lp.curveBuyQuote(p, SOL);
+  const q = lp.curveBuyQuote(p, UNIT);
   const before = await tokenBal(trader.publicKey, l.mint);
-  await sendWith(connection, trader, lp.curveBuyTx(program, p, trader.publicKey, SOL, lp.atLeast(q.out, 50), false));
+  await sendWith(connection, trader, lp.curveBuyTx(program, p, trader.publicKey, UNIT, lp.atLeast(q.out, 50), false));
   const got = (await tokenBal(trader.publicKey, l.mint)) - before;
-  check("a 1 SOL buy gets exactly the SDK's quote", got === q.out, `${got} vs ${q.out}`);
+  check("a buy gets exactly the SDK's quote", got === q.out, `${got} vs ${q.out}`);
   const p2 = await pool(l.pool);
   check("the ledgers grew by the quote's split", p2.creatorOwed - p.creatorOwed === q.creator && p2.buybackOwed - p.buybackOwed === q.buyback && p2.treasuryOwed - p.treasuryOwed === q.treasury);
   check("the reserve grew by the net", p2.resB - p.resB === q.net);
@@ -84,15 +101,18 @@ check("the surcharge is over", lp.surchargeAt(p, await connection.getSlot()) ===
   p = await pool(l.pool);
   check("the final buy graduates the pool in the same transaction", p.phase === "amm");
   check("the buyer paid what the quote said (and the network fee), the rest came back", spent >= q.paid && spent - q.paid < 50_000n, `${spent} vs ${q.paid}`);
-  check("the AMM holds the 200M tokens and the SOL raised", p.resA === lp.AMM_TOKENS && p.resB >= p.graduationSol && p.virtA === 0n && p.virtB === 0n, `${p.resA} ${p.resB}`);
+  // selling the curve out raises 3 × (graduation / 3, rounded down): up to 2 lamports under graduation,
+  // and the rounding of every trade before only adds to it
+  check("the AMM holds the 200M tokens and the SOL raised", p.resA === lp.AMM_TOKENS &&
+    p.resB >= p.graduationSol - p.graduationSol % 3n && p.virtA === 0n && p.virtB === 0n, `${p.resA} ${p.resB}`);
   check("the vault balances after graduation", await vaultOk(p));
 }
 
 console.log("The AMM");
 {
-  const q = lp.ammQuote(p, true, SOL / 2n);
+  const q = lp.ammQuote(p, true, UNIT / 2n);
   const before = await tokenBal(trader.publicKey, l.mint);
-  await sendWith(connection, trader, lp.swapTx(program, p, trader.publicKey, lp.TOKEN_2022, true, SOL / 2n, lp.atLeast(q.out, 50)));
+  await sendWith(connection, trader, lp.swapTx(program, p, trader.publicKey, lp.TOKEN_2022, true, UNIT / 2n, lp.atLeast(q.out, 50)));
   check("a swap of SOL in gets exactly the quote", (await tokenBal(trader.publicKey, l.mint)) - before === q.out);
   p = await pool(l.pool);
   const tokens = (await tokenBal(trader.publicKey, l.mint)) / 3n;
@@ -133,11 +153,15 @@ console.log("Fees");
   check("the creator claims their fees", p.creatorOwed === 0n && gained > owed - 20_000n && gained <= owed, `${gained} vs ${owed}`);
   check("the vault balances after the sweep and claim", await vaultOk(p));
 
-  // Config's least time between buybacks, on the cluster's clock (the program refuses one sooner)
-  while (c1.lastBuyback > 0n &&
-      BigInt((await connection.getBlockTime(await connection.getSlot())) ?? 0) < c1.lastBuyback + c1.buybackInterval) {
-    await sleep(2000);
+  // Config's least time between buybacks, on the cluster's clock (the program refuses one sooner); on devnet
+  // (an hour) the buyback waits for the next run rather than this one waiting
+  const clock = async () => BigInt((await connection.getBlockTime(await connection.getSlot())) ?? 0);
+  if (DEVNET && c1.lastBuyback > 0n && (await clock()) < c1.lastBuyback + c1.buybackInterval) {
+    console.log(`  (the buyback is skipped: the last was less than ${c1.buybackInterval} s ago)`);
+    console.log(`\n${passed} passed, ${failed} failed`);
+    process.exit(failed ? 1 : 0);
   }
+  while (c1.lastBuyback > 0n && (await clock()) < c1.lastBuyback + c1.buybackInterval) await sleep(2000);
   const leanPool = await pool(c1.leanPool);
   const vault = (await connection.getAccountInfo(c1.buybackVault)).data.readBigUInt64LE(64);
   const spend = vault < c1.maxBuybackSol ? vault : c1.maxBuybackSol;

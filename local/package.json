@@ -2,5 +2,11 @@
   "name": "launchpad-local",
   "private": true,
   "type": "module",
-  "dependencies": { "@launchpad/sdk": "*", "@solana/web3.js": "1.98.4" }
+  "dependencies": {
+    "@launchpad/sdk": "*",
+    "@solana/web3.js": "1.98.4"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2"
+  }
 }

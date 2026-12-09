@@ -28,7 +28,9 @@ const settings = { slip: Number(store.get("lp.slip", 100)), prio: Number(store.g
 
 const SOL = 1_000_000_000n;
 function parseUnits(text, decimals) {
-  const t = String(text).trim().replace(/,/g, "");
+  // a lone comma is a decimal point (1,5 = 1.5); a comma with a point, or two, is ambiguous: refused
+  let t = String(text).trim();
+  if (t.includes(",")) { if (t.includes(".") || t.indexOf(",") !== t.lastIndexOf(",")) return null; t = t.replace(",", "."); }
   if (!/^\d*\.?\d*$/.test(t) || t === "" || t === ".") return null;
   const [w, f = ""] = t.split(".");
   if (f.length > decimals) return null;
@@ -44,14 +46,18 @@ function fmt(units, decimals, digits = 4) {
   frac = frac.replace(/0+$/, "");
   return (units < 0n ? "-" : "") + whole.toLocaleString("en-US") + (frac ? "." + frac : "");
 }
-const plain = (units, decimals) => fmt(units, decimals, decimals).replace(/,/g, "");
+/** Every digit, for an input field (Max must sell all, not all but the dust). */
+const plain = (units, decimals) => {
+  const u = BigInt(units), base = 10n ** BigInt(decimals), f = (u % base).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return (u / base).toString() + (f ? "." + f : "");
+};
 const sol = (l, d = 4) => fmt(l, 9, d);
 const tok = (u, d = 2) => fmt(u, 6, d);
-/** A small price, its zeros counted: 0.0₇5035. */
+/** A small price, the zeros after the point counted: 0.0₇5035 is 0.000000050 35. */
 function price(x) {
   if (!isFinite(x) || x <= 0) return "–";
   if (x >= 0.001) return x.toPrecision(4);
-  const zeros = Math.floor(-Math.log10(x)) - 1;
+  const zeros = Math.floor(-Math.log10(x));
   const sub = String(zeros).split("").map((c) => "₀₁₂₃₄₅₆₇₈₉"[c]).join("");
   return "0.0" + sub + Math.round(x * 10 ** (zeros + 4)).toString().slice(0, 4);
 }
@@ -89,18 +95,45 @@ function showWallets() {
     b.querySelector("span").textContent = w.name;
     b.onclick = async () => {
       try {
-        const r = await w.features["standard:connect"].connect();
-        const acc = (r.accounts || w.accounts)[0];
-        if (!acc) throw new Error("the wallet gave no account");
-        wallet = w; account = acc; devKey = null; user = new PublicKey(acc.address);
+        await connectWallet(w, false);
         $("walletDialog").close();
-        onWallet();
       } catch (e) { toast("Couldn't connect", e.message || String(e), "bad"); }
     };
     list.append(b);
   }
 }
-wallets.on("register", showWallets);
+/** Connects `w` (silently: only if the wallet already trusts this site, with no prompt) and remembers it, so a
+ * reload or a new visit reconnects without asking again. Follows the wallet's account changes. */
+let unfollow = null;
+async function connectWallet(w, silent) {
+  const r = await w.features["standard:connect"].connect(silent ? { silent: true } : undefined);
+  const acc = (r?.accounts || w.accounts)[0];
+  if (!acc) { if (silent) return false; throw new Error("the wallet gave no account"); }
+  setAccount(w, acc);
+  store.set("lp.wallet", w.name);
+  unfollow?.();
+  unfollow = w.features["standard:events"]?.on("change", ({ accounts }) => {
+    if (wallet !== w || !accounts) return;
+    if (accounts.length) { if (accounts[0].address !== account?.address) setAccount(w, accounts[0]); }
+    else { wallet = account = user = null; onWallet(); } // the wallet disconnected this site
+  }) ?? null;
+  return true;
+}
+function setAccount(w, acc) {
+  wallet = w; account = acc; devKey = null; user = new PublicKey(acc.address);
+  onWallet();
+}
+/** The wallet used last, reconnected without a prompt as soon as it shows up (extensions register late). */
+let resumed = false;
+async function resumeWallet() {
+  const name = store.get("lp.wallet", "");
+  if (resumed || !name || user) return;
+  const w = usable().find((x) => x.name === name);
+  if (!w) return;
+  resumed = true;
+  try { await connectWallet(w, true); } catch {}
+}
+wallets.on("register", () => { showWallets(); resumeWallet(); });
 const askWallet = () => { showWallets(); $("walletDialog").showModal(); };
 
 function useDevKey() {
@@ -114,14 +147,16 @@ function useDevKey() {
 $("devUse").onclick = async () => {
   useDevKey();
   $("walletDialog").close();
-  if ((await connection.getBalance(user)) < 1e9) await airdrop();
+  if ((await connection.getBalance(user)) < 0.5e9) await airdrop();
 };
 async function airdrop() {
-  const t = toast("Airdrop", "Asking the local validator for 10 test SOL", "busy", null, true);
+  // the local validator gives 10; devnet's faucet allows less, and refuses when asked too often
+  const n = LOCALNET ? 10 : 1;
+  const t = toast("Airdrop", `Asking ${LOCALNET ? "the local validator" : "the devnet faucet"} for ${n} test SOL`, "busy", null, true);
   try {
-    const sig = await connection.requestAirdrop(user, 10e9);
+    const sig = await connection.requestAirdrop(user, n * 1e9);
     await lp.confirm(connection, sig);
-    t.remove(); toast("10 test SOL arrived", "", "ok");
+    t.remove(); toast(`${n} test SOL arrived`, "", "ok");
   } catch (e) { t.remove(); toast("Airdrop failed", e.message, "bad"); }
   refreshBalance();
 }
@@ -136,11 +171,15 @@ function onWallet() {
   refreshBalance();
   route();
 }
-$("connect").onclick = () => {
+$("connect").onclick = async () => {
   if (!user) return askWallet();
+  if (!confirm(`Disconnect ${short(user.toBase58())}?`)) return;
+  const w = wallet;
+  unfollow?.(); unfollow = null;
   wallet = account = devKey = user = null;
-  store.del("lp.usedev");
+  store.del("lp.usedev"); store.del("lp.wallet");
   onWallet();
+  try { await w?.features["standard:disconnect"]?.disconnect(); } catch {}
 };
 
 /** Signs and sends `tx` (the wallet first, then the extra signers: a wallet may add an instruction of its own
@@ -160,9 +199,13 @@ async function sendTx(tx, extra = [], onSent) {
     if (extra.length) signed.partialSign(...extra);
     raw = signed.serialize();
   }
-  const sig = await connection.sendRawTransaction(raw, { maxRetries: 5 });
+  const sent = Transaction.from(raw);
+  const ours = (i) => !!sent.instructions[i]?.programId.equals(program);
+  let sig;
+  try { sig = await connection.sendRawTransaction(raw, { maxRetries: 5 }); }
+  catch (e) { throw new Error(lp.explain(String(e?.message || e), ours)); } // refused in simulation: never sent
   onSent?.(sig);
-  await lp.confirm(connection, sig, lastValidBlockHeight);
+  await lp.confirm(connection, sig, lastValidBlockHeight, ours);
   return sig;
 }
 
@@ -182,37 +225,58 @@ function toast(title, text = "", kind = "", link = null, keep = false) {
 }
 const said = (e) => { const m = String(e?.message || e); return /reject|denied|cancel/i.test(m) ? "You cancelled it in your wallet." : lp.explain(m); };
 
-/** Runs `steps` (each: a label and a function that sends one transaction), with the button busy. */
-async function run(button, steps, after) {
+/** Runs `steps` (each: a label and a function that sends one transaction), with the button busy, one action
+ * at a time: while it runs, the periodic refresh leaves every action button disabled (`acting`). `touched`: the
+ * pools it changes, read again from the chain after it so the next quote does not use the state before it. */
+async function run(button, steps, after, touched = view === "token" && current ? [current] : []) {
   if (!user) { askWallet(); return false; }
+  if (acting) return false;
+  acting = true;
   const was = button.textContent;
   button.disabled = true;
   let ok = false;
-  for (const [label, fn] of steps) {
-    button.textContent = devKey ? "Sending…" : "Confirm in your wallet…";
-    const busy = toast(label, devKey ? "Sending" : "Waiting for your wallet to sign", "busy", null, true);
-    try {
-      const sig = await fn((s) => { button.textContent = "Confirming…"; busy.querySelector("span").textContent = "Sent. Waiting for the network to confirm"; });
-      busy.remove();
-      toast(`${label}: done`, "", "ok", sig ? explorer("tx", sig) : null);
-      ok = true;
-    } catch (e) {
-      busy.remove();
-      toast(`${label} didn't go through`, said(e), "bad");
-      ok = false;
-      break;
+  try {
+    for (const [label, fn] of steps) {
+      button.textContent = devKey ? "Sending…" : "Confirm in your wallet…";
+      const busy = toast(label, devKey ? "Sending" : "Waiting for your wallet to sign", "busy", null, true);
+      let sent = null;
+      try {
+        const sig = await fn((s) => { sent = s; button.textContent = "Confirming…"; busy.querySelector("span").textContent = "Sent. Waiting for the network to confirm"; });
+        busy.remove();
+        toast(`${label}: done`, "", "ok", sig ? explorer("tx", sig) : null);
+        ok = true;
+      } catch (e) {
+        busy.remove();
+        // sent, but the network did not say how it went: it may still land, so no retry without a look
+        if (sent && e?.unknown) toast(`${label}: not confirmed yet`, "The network didn't answer in time. Check the transaction before you try again.", "bad", explorer("tx", sent), true);
+        else toast(`${label} didn't go through`, said(e), "bad");
+        ok = false;
+        break;
+      }
     }
+    if (ok) await freshen(touched);
+  } finally {
+    acting = false;
+    button.textContent = was;
+    button.disabled = false;
   }
-  button.textContent = was;
-  button.disabled = false;
-  await refreshAll();
   if (ok && after) await after();
+  await refreshAll();
   return ok;
+}
+/** Reads `addresses` (pools) from the chain, to stand in for the backend's copy until it has caught up. */
+async function freshen(addresses) {
+  await Promise.all(addresses.map(async (a) => {
+    const p = await lp.fetchPool(connection, new PublicKey(a)).catch(() => null);
+    if (p) fresh.set(a, { p, at: Date.now() });
+  }));
 }
 
 // ------------------------------------------------------------------ state
 
 let launching = false;    // one launch at a time: a second click while the metadata uploads would launch a second coin
+let acting = false;       // a transaction is being signed or confirmed (run): no other action starts meanwhile
+const fresh = new Map();  // pool → { p: the chain's state after this page's action, at }: until the backend has it
 let pools = [];           // from the backend, as the SDK's pools (plus the backend's fields)
 let config = null;        // Config, from the chain
 let stats = null;
@@ -220,7 +284,16 @@ let balance = 0n;         // the user's SOL, in lamports
 let slot = 0;
 
 async function refreshPools() {
-  try { pools = (await api("/api/pools")).pools.map(asPool); } catch (e) { console.warn(e); }
+  try {
+    const r = await api("/api/pools");
+    pools = r.pools.map(asPool);
+    for (const p of pools) {
+      const a = p.address.toBase58(), f = fresh.get(a);
+      if (!f) continue;
+      if (r.at > f.at + 2000) fresh.delete(a); // the backend read the pool after our action
+      else Object.assign(p, f.p);
+    }
+  } catch (e) { console.warn(e); }
 }
 async function refreshConfig() {
   try { config = await lp.fetchConfig(connection, program); } catch (e) { console.warn(e); }
@@ -229,8 +302,11 @@ async function refreshBalance() {
   balance = user ? BigInt(await connection.getBalance(user).catch(() => 0)) : 0n;
   if ($("lBal")) $("lBal").textContent = user ? sol(balance) : "–";
 }
+let configAt = 0;
 async function refreshAll() {
-  await Promise.all([refreshPools(), refreshBalance(), connection.getSlot().then((s) => (slot = s)).catch(() => {})]);
+  // Config: again when it failed, and every minute (the admin may change the parameters)
+  const cfgNow = !config || Date.now() - configAt > 60_000 ? refreshConfig().then(() => { if (config) configAt = Date.now(); }) : null;
+  await Promise.all([refreshPools(), refreshBalance(), connection.getSlot().then((s) => (slot = s)).catch(() => {}), cfgNow]);
   render();
 }
 const poolAt = (k) => pools.find((p) => p.address.toBase58() === k);
@@ -342,7 +418,8 @@ function renderLaunch() {
   if (dev == null) checks.push(["bad", "That amount isn't a number of SOL."]);
   else if (dev > 0n && config) {
     q = lp.devBuyQuote(config, dev);
-    if (!q || !q.allowed || q.complete) checks.push(["bad", `That buys more than the ${pct(config.devBuyCapBps)} cap: at most ${sol(lp.maxDevBuy(config))} SOL.`]);
+    if (!q) checks.push(["bad", "That is too little to buy a token."]);
+    else if (!q.allowed || q.complete) checks.push(["bad", `That buys more than the ${pct(config.devBuyCapBps)} cap: at most ${sol(lp.maxDevBuy(config))} SOL.`]);
   }
   $("lDevOut").textContent = q && q.allowed ? `≈ ${tok(q.out, 0)} tokens (${(Number(q.out) / Number(lp.SUPPLY) * 100).toFixed(2)}% of the supply)` : " ";
   const rent = 0.012; // the mint, pool, LP mint and vaults, about
@@ -350,21 +427,30 @@ function renderLaunch() {
   $("lChecks").innerHTML = checks.map(([c, t]) => `<div class="${c}">${esc(t)}</div>`).join("");
   const missing = launchProblems();
   const go = $("lGo");
-  if (launching) return; // the button stays as the launch set it
+  if (launching || acting) return; // the button stays as the launch set it
   go.disabled = !!user && (missing.length > 0 || checks.some(([c]) => c === "bad"));
   go.textContent = !user ? "Connect a wallet" : missing.length ? `${missing[0]}, please` : dev > 0n ? `Launch and buy ${sol(dev)} SOL` : "Launch";
 }
+const LAUNCH_FIELDS = ["lName", "lSymbol", "lDesc", "lWeb", "lTw", "lTg", "lDev", "lImage", "lDevMax"];
 $("lGo").onclick = async () => {
   if (!user) return askWallet();
-  if (launching) return;
+  if (launching || acting) return;
   launching = true;
   $("lGo").disabled = true;
   $("lGo").textContent = "Uploading the image and details…";
+  for (const id of LAUNCH_FIELDS) $(id).disabled = true;
   try { await launchNow(); }
   catch (e) { toast("The launch didn't go through", said(e), "bad"); }
-  finally { launching = false; if (view === "launch") renderLaunch(); }
+  finally {
+    launching = false;
+    for (const id of LAUNCH_FIELDS) $(id).disabled = false;
+    if (view === "launch") renderLaunch();
+  }
 };
 async function launchNow() {
+  // the form, read once: the metadata and the mint carry the same name and symbol
+  const f = { name: $("lName").value.trim(), symbol: $("lSymbol").value.trim(), description: $("lDesc").value.trim(),
+    website: $("lWeb").value.trim(), twitter: $("lTw").value.trim(), telegram: $("lTg").value.trim() };
   const dev = $("lDev").value.trim() ? parseUnits($("lDev").value, 9) : 0n;
   const q = dev > 0n ? lp.devBuyQuote(config, dev) : null;
   const steps = $("lSteps").children;
@@ -372,22 +458,23 @@ async function launchNow() {
   let made = null, uri = null;
   mark(0);
   try {
-    uri = (await api("/api/metadata", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
-      name: $("lName").value.trim(), symbol: $("lSymbol").value.trim(), description: $("lDesc").value.trim(), image,
-      website: $("lWeb").value.trim(), twitter: $("lTw").value.trim(), telegram: $("lTg").value.trim() }) })).uri;
+    uri = (await api("/api/metadata", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...f, image }) })).uri;
   } catch (e) { toast("The image and metadata didn't upload", e.message, "bad"); mark(-1); return; }
   mark(1);
-  made = await lp.launchTxs(connection, program, user, { name: $("lName").value.trim(), symbol: $("lSymbol").value.trim(), uri,
+  made = await lp.launchTxs(connection, program, user, { name: f.name, symbol: f.symbol, uri,
     devBuy: dev, devMinOut: q ? lp.atLeast(q.out, settings.slip) : 0n, priority: settings.prio });
   const ok = await run($("lGo"), [
     ["Create the coin's accounts", (s) => sendTx(made.setup.tx, made.setup.signers, s).then((x) => { mark(2); return x; })],
     ["Launch", (s) => sendTx(made.launch.tx, made.launch.signers, s)],
-  ]);
+  ], null, []);
   if (ok) {
     mark(3);
     for (const id of ["lName", "lSymbol", "lDesc", "lWeb", "lTw", "lTg", "lDev"]) $(id).value = "";
     image = null; $("dropImg").outerHTML = `<span class="ph" id="dropImg">+</span>`;
-    location.hash = `#/t/${made.pool.toBase58()}`;
+    // the coin's page, once the backend lists the coin (it reads the chain every few seconds)
+    const a = made.pool.toBase58();
+    for (let i = 0; i < 20 && !poolAt(a); i++) { await new Promise((r) => setTimeout(r, 1000)); await refreshPools(); }
+    location.hash = `#/t/${a}`;
   } else mark(-1);
 }
 
@@ -395,18 +482,29 @@ async function launchNow() {
 
 const tokenState = {
   side: "buy", interval: 60, tokenBal: 0n, lpBal: 0n, progA: lp.TOKEN_2022, trades: [], candles: [], liqTab: "dep", wdPct: 0,
-  reset() { Object.assign(this, { side: "buy", tokenBal: 0n, lpBal: 0n, trades: [], candles: [], wdPct: 0 }); $("tradeIn").value = ""; },
+  reset() {
+    Object.assign(this, { side: "buy", tokenBal: 0n, lpBal: 0n, progA: lp.TOKEN_2022, trades: [], candles: [], wdPct: 0 });
+    $("tradeIn").value = ""; $("depSol").value = "";
+  },
 };
 async function loadToken() {
-  const p = poolAt(current);
-  if (!p) { await refreshPools(); if (!poolAt(current)) { $("tkHead").innerHTML = `<h1>No such coin</h1>`; return; } }
-  const pool = poolAt(current);
+  const key = current; // the coin this load is for: if the page moves to another meanwhile, its results are dropped
+  if (!poolAt(key)) { await refreshPools(); if (current !== key) return; if (!poolAt(key)) { $("tkHead").innerHTML = `<h1>No such coin</h1>`; return; } }
+  const pool = poolAt(key);
   const mintAcc = await connection.getAccountInfo(pool.mintA).catch(() => null);
+  if (current !== key) return;
   if (mintAcc) tokenState.progA = mintAcc.owner;
-  const [t, c] = await Promise.all([api(`/api/trades?pool=${current}&limit=100`).catch(() => ({ trades: [] })), api(`/api/chart?pool=${current}&interval=${tokenState.interval}`).catch(() => ({ candles: [] }))]);
+  // the pool itself from the chain too: quotes and plans use its state now, not the backend's of a few seconds ago
+  const [t, c, now] = await Promise.all([api(`/api/trades?pool=${key}&limit=100`).catch(() => ({ trades: [] })),
+    api(`/api/chart?pool=${key}&interval=${tokenState.interval}`).catch(() => ({ candles: [] })),
+    lp.fetchPool(connection, new PublicKey(key)).catch(() => null)]);
+  if (current !== key) return;
+  if (now) { fresh.set(key, { p: now, at: Date.now() }); Object.assign(poolAt(key) || {}, now); }
   tokenState.trades = t.trades; tokenState.candles = c.candles;
   if (user) {
-    [tokenState.tokenBal, tokenState.lpBal] = await Promise.all([tokenBalance(user, pool.mintA, tokenState.progA), tokenBalance(user, pool.lpMint, lp.TOKEN)]);
+    const bals = await Promise.all([tokenBalance(user, pool.mintA, tokenState.progA), tokenBalance(user, pool.lpMint, lp.TOKEN)]);
+    if (current !== key) return;
+    [tokenState.tokenBal, tokenState.lpBal] = bals;
   }
   renderToken();
 }
@@ -455,7 +553,7 @@ function renderToken() {
   // the creator's fees
   const mine = user && p.kind === "launch" && p.creator.equals(user);
   $("tkClaim").hidden = !mine;
-  if (mine) {
+  if (mine && !acting) {
     $("tkClaim").innerHTML = `<div><b>Your creator fees</b><div class="sub">${sol(p.creatorOwed, 6)} SOL to claim · ${sol(p.creatorPaid, 6)} SOL claimed before</div></div><button class="go" id="claimGo" type="button" ${p.creatorOwed > 0n ? "" : "disabled"}>Claim</button>`;
     $("claimGo").onclick = () => run($("claimGo"), [["Claim creator fees", (s) => sendTx(lp.claimTx(program, p, user, settings.prio), [], s)]], loadToken);
   }
@@ -474,6 +572,7 @@ function tradeQuote(p) {
   const amount = parseUnits($("tradeIn").value, buy ? 9 : 6);
   if (!amount) return { amount };
   if (p.phase === "curve") {
+    if (!slot) return { amount, waiting: true }; // the launch surcharge depends on it
     const extra = lp.surchargeAt(p, slot);
     return { amount, extra, q: buy ? lp.curveBuyQuote(p, amount, extra) : lp.curveSellQuote(p, amount, extra) };
   }
@@ -490,10 +589,11 @@ function renderTrade() {
   $("tradeInLab").textContent = buy ? "You pay" : "You sell";
   $("tradeBal").textContent = user ? `Balance ${buy ? sol(balance) + " SOL" : tok(tokenState.tokenBal)}` : "";
   $("slipLabel").textContent = `${pct(settings.slip)} slippage`;
-  const { amount, q, extra } = tradeQuote(p);
+  const { amount, q, extra, waiting } = tradeQuote(p);
   const facts = [];
   let problem = null;
   if (p.phase === "complete") problem = "Graduating: trading resumes in its pool in a moment";
+  else if (waiting) problem = "Reading the network…";
   else if (amount === null && $("tradeIn").value) problem = "Not a number";
   else if (amount && !q) problem = buy ? "Too small, or more than is left" : "Too small, or more than the reserve holds";
   else if (amount && user && (buy ? amount > spendableSol() : amount > tokenState.tokenBal)) problem = buy ? "Not enough SOL" : "You don't hold that many";
@@ -514,8 +614,10 @@ function renderTrade() {
   $("tradeFacts").innerHTML = facts.map(([a, b, c = ""]) => `<div><span>${a}</span><b class="${c}">${b}</b></div>`).join("");
   const go = $("tradeGo");
   go.className = "go" + (buy ? "" : " danger");
-  go.disabled = !!user && (!q || !!problem);
-  go.textContent = !user ? "Connect a wallet" : problem || (!amount ? "Enter an amount" : buy ? "Buy" : "Sell");
+  if (!acting) {
+    go.disabled = !!user && (!q || !!problem);
+    go.textContent = !user ? "Connect a wallet" : problem || (!amount ? "Enter an amount" : buy ? `Buy for ${sol(amount)} SOL` : `Sell ${tok(amount)} $${p.meta.symbol || "TOKEN"}`);
+  }
   $("tradeNote").textContent = p.phase === "curve" ? "Prices on the curve rise with every buy and fall with every sale." : "";
   $("tradePresets").innerHTML = buy && user ? ["0.1", "0.5", "1"].map((v) => `<button class="pill" type="button" data-v="${v}">${v}</button>`).join("") : "";
   for (const b of $("tradePresets").querySelectorAll("button")) b.onclick = () => { $("tradeIn").value = b.dataset.v; renderTrade(); };
@@ -560,15 +662,19 @@ function renderLiquidity() {
   $("depFacts").innerHTML = d ? `<div><span>With it, about</span><b>${tok(d.a)} ${esc(symbol)}</b></div><div><span>Your share of the pool</span><b>${(Number(d.shares) / Number(p.shares + d.shares) * 100).toFixed(3)}%</b></div>
     <div><span>Liquidity earns</span><b>${pct(p.lpFeeBps)} of every swap</b></div>` : "";
   const dProblem = !d ? "Enter an amount of SOL" : user && d.b > spendableSol() ? "Not enough SOL" : user && d.maxA > tokenState.tokenBal ? `Not enough ${symbol}` : null;
-  $("depGo").disabled = !!user && !!dProblem;
-  $("depGo").textContent = !user ? "Connect a wallet" : dProblem || "Add liquidity";
+  if (!acting) {
+    $("depGo").disabled = !!user && !!dProblem;
+    $("depGo").textContent = !user ? "Connect a wallet" : dProblem || `Add ${sol(d.b)} SOL of liquidity`;
+  }
   $("wdBal").textContent = tok(tokenState.lpBal);
   for (const b of $("wdPane").querySelectorAll("[data-p]")) b.setAttribute("aria-pressed", String(Number(b.dataset.p) === tokenState.wdPct));
   const shares = (tokenState.lpBal * BigInt(tokenState.wdPct)) / 100n;
   const outA = p.shares ? (shares * p.resA) / p.shares : 0n, outB = p.shares ? (shares * p.resB) / p.shares : 0n;
   $("wdFacts").innerHTML = shares ? `<div><span>You receive, about</span><b>${sol(outB)} SOL + ${tok(outA)} ${esc(symbol)}</b></div>` : "";
-  $("wdGo").disabled = !!user && !shares;
-  $("wdGo").textContent = !user ? "Connect a wallet" : !tokenState.lpBal ? "You hold no liquidity here" : !shares ? "Choose how much" : "Remove liquidity";
+  if (!acting) {
+    $("wdGo").disabled = !!user && !shares;
+    $("wdGo").textContent = !user ? "Connect a wallet" : !tokenState.lpBal ? "You hold no liquidity here" : !shares ? "Choose how much" : "Remove liquidity";
+  }
 }
 $("depGo").onclick = () => {
   if (!user) return askWallet();
@@ -615,6 +721,7 @@ function drawChart(candles) {
 // ------------------------------------------------------------------ my launches
 
 async function renderMe() {
+  if (acting) return; // a claim is in flight: its button stays as it is
   if (!user) { $("meList").innerHTML = `<div class="empty-state">Connect a wallet to see your launches.</div>`; return; }
   const mine = pools.filter((p) => p.kind === "launch" && p.creator.equals(user));
   if (!mine.length) { $("meList").innerHTML = `<div class="empty-state">This wallet hasn't launched a coin. <a href="#/launch" style="color:var(--accent)">Launch one</a>.</div>`; return; }
@@ -624,7 +731,7 @@ async function renderMe() {
       <button class="go" type="button" data-claim="${p.address.toBase58()}" ${p.creatorOwed > 0n ? "" : "disabled"}>Claim</button></div>`).join("");
   for (const b of $("meList").querySelectorAll("[data-claim]")) b.onclick = () => {
     const p = poolAt(b.dataset.claim);
-    run(b, [[`Claim fees of $${p.meta.symbol}`, (s) => sendTx(lp.claimTx(program, p, user, settings.prio), [], s)]]);
+    run(b, [[`Claim fees of $${p.meta.symbol}`, (s) => sendTx(lp.claimTx(program, p, user, settings.prio), [], s)]], null, [b.dataset.claim]);
   };
 }
 
@@ -654,6 +761,7 @@ if (!program) {
   document.querySelector("main").innerHTML = `<div class="empty-state">This site has no program set (config.js).</div>`;
 } else {
   if (cfg.devWallet && store.get("lp.usedev", "") === "1") useDevKey();
+  else resumeWallet();
   await Promise.all([refreshConfig(), refreshAll()]);
   route();
   setInterval(async () => {
