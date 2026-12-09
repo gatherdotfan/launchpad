@@ -161,6 +161,12 @@ async function uriJson(uri) {
   return t.length < 20000 ? JSON.parse(t) : null;
 }
 const safeLink = (v) => (typeof v === "string" && /^https:\/\/[^\s"<>]{1,200}$/.test(v) ? v : "");
+/** An image this server keeps (DATA_DIR), named by a local address (http or https, any port): served from this
+ * origin instead, since a launch's URI never changes and the address it was made under may not be reachable. */
+const ownImage = (v) => {
+  const m = typeof v === "string" && /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/m\/([0-9a-f]{16}\.(?:png|jpg|webp|gif))$/.exec(v);
+  return m && existsSync(join(DATA, "m", m[1])) ? `/m/${m[1]}` : "";
+};
 const safeImage = (v) => (typeof v === "string" && /^(https:\/\/[^\s"<>]{1,300}|http:\/\/(localhost|127\.0\.0\.1):\d+\/m\/[0-9a-f]{16}\.(png|jpg|webp|gif))$/.test(v) ? v : "");
 
 async function metaOf(mint) {
@@ -173,7 +179,7 @@ async function metaOf(mint) {
   if (m?.uri) {
     try {
       const j = await uriJson(m.uri);
-      if (j) Object.assign(out, { image: safeImage(j.image), description: String(j.description || "").slice(0, 500),
+      if (j) Object.assign(out, { image: ownImage(j.image) || safeImage(j.image), description: String(j.description || "").slice(0, 500),
         links: { website: safeLink(j.website || j.external_url), twitter: safeLink(j.twitter), telegram: safeLink(j.telegram) } });
     } catch {}
   }
@@ -412,7 +418,7 @@ const server = http.createServer(async (req, res) => {
       let body = null;
       try { body = JSON.parse(raw); } catch { return send(res, 400, { error: "JSON, please" }); }
       try {
-        const proto = LOCAL ? "http" : "https";
+        const proto = LOCAL || /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.host || "") ? "http" : "https";
         const out = await storeMetadata(body, process.env.PUBLIC_URL || `${proto}://${req.headers.host}`);
         posted.set(ip, [...recentPosts, now]);
         return send(res, 200, out);
